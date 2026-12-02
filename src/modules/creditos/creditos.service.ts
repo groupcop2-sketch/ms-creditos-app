@@ -1075,7 +1075,9 @@ async function ensureCalendarioParamColumns(client: ClientLike) {
   `);
 }
 
-function parseLocalDate(value: string) {
+function parseLocalDate(value: string | Date) {
+  // pg returns `date` columns as Date (local midnight); request payloads send 'YYYY-MM-DD'.
+  if (value instanceof Date) return new Date(value.getFullYear(), value.getMonth(), value.getDate());
   const [year, month, day] = value.slice(0, 10).split('-').map(Number);
   return new Date(year, month - 1, day);
 }
