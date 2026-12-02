@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { JwtUserPayload } from '../../types/auth.js';
-import { createAliado, listAliados, listAliadosCatalogs } from './aliados.service.js';
+import { createAliado, listAliados, listAliadosCatalogs, updateAliado } from './aliados.service.js';
 
 const direccionSchema = z.object({
   idTipoVia: z.coerce.number().int().positive(),
@@ -23,7 +23,7 @@ const aliadoSchema = z.object({
   identificacion: z.string().min(1),
   primerNombre: z.string().min(1),
   segundoNombre: z.string().trim().nullable().optional(),
-  primerApellido: z.string().min(1),
+  primerApellido: z.string().trim().nullable().optional(),
   segundoApellido: z.string().trim().nullable().optional(),
   telefono: z.string().min(1),
   correo: z.string().email(),
@@ -77,5 +77,10 @@ export async function aliadosRoutes(app: FastifyInstance) {
   app.post('/', { preHandler: [app.authenticate, requirePermission('aliados:create')] }, async (request) => {
     const body = aliadoSchema.parse(request.body);
     return createAliado(body);
+  });
+
+  app.put('/:id', { preHandler: [app.authenticate, requirePermission('aliados:update')] }, async (request) => {
+    const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    return updateAliado(id, aliadoSchema.parse(request.body));
   });
 }
