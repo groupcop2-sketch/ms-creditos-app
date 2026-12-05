@@ -262,7 +262,7 @@ async function getPublishedOrLatestVersion(id) {
         throw new SecurityError('Plantilla sin versiones', 404);
     return result.rows[0];
 }
-async function createTextPdf(title, content) {
+export async function createTextPdf(title, content) {
     const pdf = await PDFDocument.create();
     const font = await pdf.embedFont(StandardFonts.Helvetica);
     const bold = await pdf.embedFont(StandardFonts.HelveticaBold);

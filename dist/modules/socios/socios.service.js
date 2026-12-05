@@ -117,7 +117,7 @@ async function upsertSocioDireccion(client, socioId, input) {
         letra_bis = $7, cuadrante_principal = $8, num_secundario = $9,
         id_letra_secundaria = $10, cuadrante_secundario = $11, complemento = $12,
         des_barrio = $13, id_ciudad = $14, es_principal = $15
-       where id_direccion = $16`, [...values, currentPrincipal.rows[0].id_direccion]);
+       where id_direccion = $16 and id_tipo_entidad = $1 and id_entidad = $2`, [...values, currentPrincipal.rows[0].id_direccion]);
     }
     else {
         await client.query(`insert into "Creditos"."TBL_DIRECCIONES" (
@@ -159,6 +159,12 @@ function mapSocio(row) {
         fechaNacimiento: row.fec_nacimiento,
         direccionCompuesta: row.direccion_compuesta,
         idDireccion: row.id_direccion,
+        direccionDetalle: row.dir_json ? {
+            idTipoVia: row.dir_json.id_tipo_via, numPrincipal: row.dir_json.num_principal, idLetraPrincipal: row.dir_json.id_letra_principal,
+            bis: row.dir_json.bis, letraBis: row.dir_json.letra_bis, cuadrantePrincipal: row.dir_json.cuadrante_principal,
+            numSecundario: row.dir_json.num_secundario, idLetraSecundaria: row.dir_json.id_letra_secundaria,
+            cuadranteSecundario: row.dir_json.cuadrante_secundario, complemento: row.dir_json.complemento, barrio: row.dir_json.des_barrio, idCiudad: row.dir_json.id_ciudad
+        } : null,
         idBanco: row.id_banco,
         banco: row.banco,
         idTipoCuenta: row.id_tipo_cuenta,
@@ -191,6 +197,7 @@ const socioSelect = `
   select i.*, c.v_nom_ciudad as ciudad, e.v_descripcion as estado,
     ti.v_sigla_identificacion as tipo_identificacion,
     dir.id_direccion,
+    to_jsonb(dir) as dir_json,
     trim(concat_ws(' ',
       tv.des_tipo_via,
       dir.num_principal,
@@ -250,7 +257,7 @@ export async function listSociosCatalogs() {
          where id_estado is null or id_estado = coalesce((select id_estado from "Creditos"."TBL_ESTADOS" where lower(v_descripcion) = 'activo' limit 1), id_estado)
          order by v_nombre`),
             client.query('select id_banco as id, des_banco as nombre from "Creditos"."TBL_BANCOS" order by des_banco'),
-            client.query('select id_tipo_cuenta as id, des_tipo_cuenta as nombre from "Creditos"."TBL_TIPO_CUENTAS" order by des_tipo_cuenta')
+            client.query('select id_tipo_cuenta as id, des_tipo_cuenta as nombre from "Creditos"."TBL_TIPO_CUENTAS" where activo order by des_tipo_cuenta')
         ]);
         return {
             tasasInversion: tasasInversion.rows.map((item) => ({
@@ -373,7 +380,13 @@ export async function updateSocio(socioId, input) {
             }
             if (input.idBanco && input.idTipoCuenta && nullableText(input.numeroCuenta)) {
                 await client.query(`insert into "Creditos"."TBL_BANCO_PERSONAS" (id_banco, id_inversionista, id_tipo_cuenta, num_cuenta, fec_creacion)
-           values ($1, $2, $3, $4, now())`, [input.idBanco, socioId, input.idTipoCuenta, nullableText(input.numeroCuenta)]);
+           select $1::int, $2::int, $3::int, $4::varchar, now()
+           where not exists (
+             select 1 from (
+               select id_banco, id_tipo_cuenta, num_cuenta from "Creditos"."TBL_BANCO_PERSONAS"
+               where id_inversionista = $2 order by fec_creacion desc limit 1
+             ) ultima where ultima.id_banco = $1 and ultima.id_tipo_cuenta = $3 and ultima.num_cuenta = $4
+           )`, [input.idBanco, socioId, input.idTipoCuenta, nullableText(input.numeroCuenta)]);
             }
             const result = await client.query(`${socioSelect} where i.id_inversionista = $1`, [socioId]);
             await client.query('commit');

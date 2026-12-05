@@ -1,11 +1,10 @@
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import { env } from '../../config/env.js';
 import { SecurityError } from '../security/security.service.js';
-// En entornos Lambda/Vercel, process.env.AWS_REGION es reservado por el runtime (suele ser us-east-1).
-// Usamos prioritariamente env.AWS_S3_REGION o 'us-east-2' para apuntar al datacenter real del bucket.
+import { verificarIntegracionActiva } from '../financieras/financieras.service.js';
+// Configuración predeterminada de fallback desde variables de entorno
 const targetRegion = env.AWS_S3_REGION || 'us-east-2';
 const targetBucket = env.AWS_S3_BUCKET || 's3-demo-financiera-009040764532-us-east-2-an';
-// Credentials evaluation
 const hasExplicitAwsCredentials = Boolean(env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY);
 let s3ClientInstance = null;
 function getS3Client() {
@@ -26,6 +25,84 @@ function getS3Client() {
     return s3ClientInstance;
 }
 /**
+ * Crea una instancia de cliente S3 dinámica basada en la configuración de la integración o fallback
+ */
+export function createS3ClientFromConfig(config) {
+    const region = config?.region || targetRegion;
+    const creds = config?.credentials;
+    const accessKeyId = creds?.accessKeyId || env.AWS_ACCESS_KEY_ID;
+    const secretAccessKey = creds?.secretAccessKey || env.AWS_SECRET_ACCESS_KEY;
+    const sessionToken = creds?.sessionToken || env.AWS_SESSION_TOKEN;
+    if (accessKeyId && secretAccessKey) {
+        return new S3Client({
+            region,
+            credentials: {
+                accessKeyId,
+                secretAccessKey,
+                ...(sessionToken ? { sessionToken } : {})
+            }
+        });
+    }
+    return getS3Client();
+}
+/**
+ * Obtiene el estado de activación y credenciales de la integración AWS_S3 para un crédito o financiera
+ */
+export async function getS3IntegrationStatus(creditoId, idFinanciera) {
+    try {
+        const status = await verificarIntegracionActiva('AWS_S3', creditoId, idFinanciera);
+        const bucket = status.accountId?.trim() ||
+            status.datosConexion?.bucket?.trim() ||
+            env.AWS_S3_BUCKET ||
+            's3-demo-financiera-009040764532-us-east-2-an';
+        const region = status.urlBase?.trim() ||
+            status.datosConexion?.region?.trim() ||
+            env.AWS_S3_REGION ||
+            'us-east-2';
+        const arn = `arn:aws:s3:::${bucket}`;
+        if (!status.activa) {
+            return {
+                activa: false,
+                bucket,
+                region,
+                arn
+            };
+        }
+        const accessKeyId = status.clientId?.trim() || env.AWS_ACCESS_KEY_ID || '';
+        const secretAccessKey = status.clientSecret?.trim() || env.AWS_SECRET_ACCESS_KEY || '';
+        const sessionToken = status.apiKey?.trim() || env.AWS_SESSION_TOKEN || undefined;
+        return {
+            activa: Boolean(accessKeyId && secretAccessKey),
+            bucket,
+            region,
+            arn,
+            credentials: accessKeyId && secretAccessKey
+                ? {
+                    accessKeyId,
+                    secretAccessKey,
+                    sessionToken
+                }
+                : undefined
+        };
+    }
+    catch (err) {
+        console.warn('[AWS S3] Error al verificar estado de integración S3, usando valores por defecto:', err.message);
+        return {
+            activa: hasExplicitAwsCredentials,
+            bucket: targetBucket,
+            region: targetRegion,
+            arn: `arn:aws:s3:::${targetBucket}`,
+            credentials: hasExplicitAwsCredentials
+                ? {
+                    accessKeyId: env.AWS_ACCESS_KEY_ID,
+                    secretAccessKey: env.AWS_SECRET_ACCESS_KEY,
+                    sessionToken: env.AWS_SESSION_TOKEN || undefined
+                }
+                : undefined
+        };
+    }
+}
+/**
  * Normaliza el nombre de la carpeta para S3 evitando caracteres no permitidos
  */
 export function sanitizeFolderName(folder) {
@@ -37,25 +114,29 @@ export function sanitizeFolderName(folder) {
 /**
  * Returns general AWS S3 bucket configuration info
  */
-export function getS3BucketConfig() {
+export function getS3BucketConfig(config) {
+    const bucket = config?.bucket || targetBucket;
+    const region = config?.region || targetRegion;
+    const hasCreds = Boolean(config?.credentials?.accessKeyId || hasExplicitAwsCredentials);
     return {
-        bucket: targetBucket,
-        region: targetRegion,
-        arn: `arn:aws:s3:::${targetBucket}`,
-        hasCredentials: hasExplicitAwsCredentials
+        bucket,
+        region,
+        arn: `arn:aws:s3:::${bucket}`,
+        hasCredentials: hasCreds
     };
 }
 /**
  * Crea una carpeta explícita en S3 asociada al número del crédito:
  * ej: Key: "CR-0001/"
  */
-export async function createS3FolderIfNotExists(folderName) {
+export async function createS3FolderIfNotExists(folderName, config) {
     const cleanFolder = sanitizeFolderName(folderName);
     const folderKey = `${cleanFolder}/`;
-    const s3 = getS3Client();
+    const bucket = config?.bucket || targetBucket;
+    const s3 = config?.credentials ? createS3ClientFromConfig(config) : getS3Client();
     try {
         const command = new PutObjectCommand({
-            Bucket: targetBucket,
+            Bucket: bucket,
             Key: folderKey,
             Body: Buffer.alloc(0),
             ContentType: 'application/x-directory',
@@ -66,11 +147,11 @@ export async function createS3FolderIfNotExists(folderName) {
             }
         });
         await s3.send(command);
-        console.log(`[AWS S3] Carpeta creada/verificada en S3: ${folderKey} en bucket ${targetBucket}`);
+        console.log(`[AWS S3] Carpeta creada/verificada en S3: ${folderKey} en bucket ${bucket}`);
     }
     catch (err) {
-        console.error(`[AWS S3] Error creando carpeta ${folderKey}:`, err);
-        throw new SecurityError(`Error conectando con AWS S3 al crear la carpeta '${folderKey}' en el bucket '${targetBucket}': ${err.message || 'Fallo de autenticación o permisos'}. Asegúrate de configurar AWS_ACCESS_KEY_ID y AWS_SECRET_ACCESS_KEY en las variables de entorno de Vercel.`, 500);
+        console.error(`[AWS S3] Error creando carpeta ${folderKey} en bucket ${bucket}:`, err);
+        throw new SecurityError(`Error conectando con AWS S3 al crear la carpeta '${folderKey}' en el bucket '${bucket}': ${err.message || 'Fallo de autenticación o permisos'}.`, 500);
     }
     return cleanFolder;
 }
@@ -103,25 +184,27 @@ export function parseBase64Image(dataString) {
 }
 /**
  * Sube una imagen base64 directamente dentro de la carpeta del crédito en el bucket S3:
- * arn:aws:s3:::s3-demo-financiera-009040764532-us-east-2-an/{carpetaCredito}/{documento}.jpg
+ * arn:aws:s3:::{targetBucket}/{carpetaCredito}/{documento}.jpg
  */
 export async function uploadBase64ImageToS3(options) {
-    const { base64Data, creditoId, fileNamePrefix, folder, numeroCredito } = options;
+    const { base64Data, creditoId, fileNamePrefix, folder, numeroCredito, s3Config } = options;
     if (!base64Data) {
         throw new SecurityError(`Datos de imagen vacíos para el archivo ${fileNamePrefix}`, 400);
     }
     const rawFolder = folder || numeroCredito || `CR-${creditoId}`;
     const cleanFolder = sanitizeFolderName(rawFolder);
+    const bucket = s3Config?.bucket || targetBucket;
+    const region = s3Config?.region || targetRegion;
     const { buffer, mimeType, extension } = parseBase64Image(base64Data);
     const timestamp = Date.now();
     const key = `${cleanFolder}/${fileNamePrefix}_${timestamp}.${extension}`;
-    const canonicalUrl = `https://${targetBucket}.s3.${targetRegion}.amazonaws.com/${key}`;
-    const s3Uri = `s3://${targetBucket}/${key}`;
-    const arn = `arn:aws:s3:::${targetBucket}/${key}`;
-    const s3 = getS3Client();
+    const canonicalUrl = `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
+    const s3Uri = `s3://${bucket}/${key}`;
+    const arn = `arn:aws:s3:::${bucket}/${key}`;
+    const s3 = s3Config?.credentials ? createS3ClientFromConfig(s3Config) : getS3Client();
     try {
         const command = new PutObjectCommand({
-            Bucket: targetBucket,
+            Bucket: bucket,
             Key: key,
             Body: buffer,
             ContentType: mimeType,
@@ -135,7 +218,7 @@ export async function uploadBase64ImageToS3(options) {
         const response = await s3.send(command);
         return {
             success: true,
-            bucket: targetBucket,
+            bucket,
             folder: cleanFolder,
             key,
             url: canonicalUrl,
@@ -148,25 +231,27 @@ export async function uploadBase64ImageToS3(options) {
         };
     }
     catch (err) {
-        console.error(`[AWS S3 ERROR] Fallo al subir imagen al bucket ${targetBucket} (${key}):`, err);
-        throw new SecurityError(`Error al subir ${fileNamePrefix} al bucket S3 '${targetBucket}': ${err.message || 'Fallo de conexión'}. Asegúrate de configurar las variables AWS_ACCESS_KEY_ID y AWS_SECRET_ACCESS_KEY en Vercel y que tengan permisos en el bucket.`, 500);
+        console.error(`[AWS S3 ERROR] Fallo al subir imagen al bucket ${bucket} (${key}):`, err);
+        throw new SecurityError(`Error al subir ${fileNamePrefix} al bucket S3 '${bucket}': ${err.message || 'Fallo de conexión'}.`, 500);
     }
 }
 /**
  * Sube un buffer binario directamente dentro de la carpeta del crédito en S3
  */
 export async function uploadBufferToS3(options) {
-    const { buffer, folder, fileName, contentType, creditoId, metadata = {} } = options;
+    const { buffer, folder, fileName, contentType, creditoId, metadata = {}, s3Config } = options;
     const cleanFolder = sanitizeFolderName(folder);
     const cleanFileName = fileName.replace(/[/\\?%*:|"<> ]/g, '_');
+    const bucket = s3Config?.bucket || targetBucket;
+    const region = s3Config?.region || targetRegion;
     const key = `${cleanFolder}/${cleanFileName}`;
-    const canonicalUrl = `https://${targetBucket}.s3.${targetRegion}.amazonaws.com/${key}`;
-    const s3Uri = `s3://${targetBucket}/${key}`;
-    const arn = `arn:aws:s3:::${targetBucket}/${key}`;
-    const s3 = getS3Client();
+    const canonicalUrl = `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
+    const s3Uri = `s3://${bucket}/${key}`;
+    const arn = `arn:aws:s3:::${bucket}/${key}`;
+    const s3 = s3Config?.credentials ? createS3ClientFromConfig(s3Config) : getS3Client();
     try {
         const command = new PutObjectCommand({
-            Bucket: targetBucket,
+            Bucket: bucket,
             Key: key,
             Body: buffer,
             ContentType: contentType,
@@ -180,7 +265,7 @@ export async function uploadBufferToS3(options) {
         const response = await s3.send(command);
         return {
             success: true,
-            bucket: targetBucket,
+            bucket,
             folder: cleanFolder,
             key,
             url: canonicalUrl,
@@ -193,7 +278,118 @@ export async function uploadBufferToS3(options) {
         };
     }
     catch (err) {
-        console.error(`[AWS S3 ERROR] Fallo al subir buffer (${key}):`, err);
-        throw new SecurityError(`Error al subir documento al bucket S3 '${targetBucket}': ${err.message || 'Fallo de conexión'}. Asegúrate de configurar AWS_ACCESS_KEY_ID y AWS_SECRET_ACCESS_KEY en Vercel.`, 500);
+        console.error(`[AWS S3 ERROR] Fallo al subir buffer (${key}) a bucket ${bucket}:`, err);
+        throw new SecurityError(`Error al subir documento al bucket S3 '${bucket}': ${err.message || 'Fallo de conexión'}.`, 500);
     }
+}
+/**
+ * Guarda un buffer binario en AWS S3 si la integración está activada para el crédito.
+ * Cuando AWS S3 está desactivada (o si la subida falla), guarda el documento como una URL base64 en Supabase.
+ */
+export async function guardarDocumentoOBase64(options) {
+    const { buffer, fileName, contentType, creditoId, numeroCredito, folder, metadata } = options;
+    const rawFolder = folder || numeroCredito || `CR-${creditoId}`;
+    const cleanFolder = sanitizeFolderName(rawFolder);
+    const s3Status = await getS3IntegrationStatus(creditoId);
+    if (s3Status.activa && s3Status.credentials) {
+        try {
+            await createS3FolderIfNotExists(cleanFolder, s3Status);
+            const s3Res = await uploadBufferToS3({
+                buffer,
+                fileName,
+                contentType,
+                folder: cleanFolder,
+                creditoId,
+                metadata,
+                s3Config: s3Status
+            });
+            return {
+                success: true,
+                storage: 'AWS_S3',
+                url: s3Res.url,
+                bucket: s3Res.bucket,
+                folder: s3Res.folder,
+                key: s3Res.key,
+                arn: s3Res.arn,
+                bytes: s3Res.bytes,
+                contentType: s3Res.contentType,
+                etag: s3Res.etag
+            };
+        }
+        catch (err) {
+            console.warn(`[AWS S3] Falló subida a bucket ${s3Status.bucket} (${err.message}). Guardando documento como URL base64 en Supabase.`);
+        }
+    }
+    else {
+        console.log(`[AWS S3] Integración desactivada para crédito ${creditoId}. Guardando como URL base64 en Supabase.`);
+    }
+    // AWS S3 desactivada -> Data URL base64 en Supabase
+    const base64Data = buffer.toString('base64');
+    const base64Url = `data:${contentType};base64,${base64Data}`;
+    return {
+        success: true,
+        storage: 'SUPABASE_BASE64',
+        url: base64Url,
+        bucket: 'supabase',
+        folder: cleanFolder,
+        key: `${cleanFolder}/${fileName}`,
+        arn: `supabase://Creditos/TBL_CREDITO_DOCUMENTOS/${creditoId}/${fileName}`,
+        bytes: buffer.length,
+        contentType
+    };
+}
+/**
+ * Guarda una imagen base64 en AWS S3 si la integración está activada para el crédito.
+ * Cuando AWS S3 está desactivada (o si la subida falla), guarda la imagen como una URL base64 en Supabase.
+ */
+export async function guardarImagenBase64OBase64(options) {
+    const { base64Data, fileNamePrefix, creditoId, numeroCredito, folder } = options;
+    const rawFolder = folder || numeroCredito || `CR-${creditoId}`;
+    const cleanFolder = sanitizeFolderName(rawFolder);
+    const { buffer, mimeType, extension } = parseBase64Image(base64Data);
+    const s3Status = await getS3IntegrationStatus(creditoId);
+    if (s3Status.activa && s3Status.credentials) {
+        try {
+            await createS3FolderIfNotExists(cleanFolder, s3Status);
+            const s3Res = await uploadBase64ImageToS3({
+                base64Data,
+                creditoId,
+                numeroCredito,
+                folder: cleanFolder,
+                fileNamePrefix,
+                s3Config: s3Status
+            });
+            return {
+                success: true,
+                storage: 'AWS_S3',
+                url: s3Res.url,
+                bucket: s3Res.bucket,
+                folder: s3Res.folder,
+                key: s3Res.key,
+                arn: s3Res.arn,
+                bytes: s3Res.bytes,
+                contentType: s3Res.contentType,
+                etag: s3Res.etag
+            };
+        }
+        catch (err) {
+            console.warn(`[AWS S3] Falló subida a S3 de ${fileNamePrefix} (${err.message}). Guardando como URL base64 en Supabase.`);
+        }
+    }
+    else {
+        console.log(`[AWS S3] Integración desactivada para crédito ${creditoId}. Guardando ${fileNamePrefix} como URL base64 en Supabase.`);
+    }
+    // AWS S3 desactivada -> Data URL base64 en Supabase
+    const base64Url = `data:${mimeType};base64,${buffer.toString('base64')}`;
+    return {
+        success: true,
+        storage: 'SUPABASE_BASE64',
+        url: base64Url,
+        bucket: 'supabase',
+        folder: cleanFolder,
+        key: `${cleanFolder}/${fileNamePrefix}.${extension}`,
+        arn: `supabase://Creditos/TBL_CREDITO_DOCUMENTOS/${creditoId}/${fileNamePrefix}`,
+        bytes: buffer.length,
+        contentType: mimeType
+    };
 }

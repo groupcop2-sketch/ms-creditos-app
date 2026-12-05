@@ -95,6 +95,12 @@ function mapAliado(row) {
         direccion: row.v_direccion,
         direccionCompuesta: row.direccion_compuesta,
         idDireccion: row.id_direccion,
+        direccionDetalle: row.dir_json ? {
+            idTipoVia: row.dir_json.id_tipo_via, numPrincipal: row.dir_json.num_principal, idLetraPrincipal: row.dir_json.id_letra_principal,
+            bis: row.dir_json.bis, letraBis: row.dir_json.letra_bis, cuadrantePrincipal: row.dir_json.cuadrante_principal,
+            numSecundario: row.dir_json.num_secundario, idLetraSecundaria: row.dir_json.id_letra_secundaria,
+            cuadranteSecundario: row.dir_json.cuadrante_secundario, complemento: row.dir_json.complemento, barrio: row.dir_json.des_barrio, idCiudad: row.dir_json.id_ciudad
+        } : null,
         idCiudad: row.id_ciudad,
         ciudad: row.ciudad,
         idTipoIdentificacion: row.id_tip_identificacion,
@@ -140,6 +146,7 @@ const aliadoSelect = `
     rlc.v_nom_ciudad as rl_ciudad,
     cc.v_nom_ciudad as camara_ciudad,
     dir.id_direccion,
+    to_jsonb(dir) as dir_json,
     trim(concat_ws(' ',
       tv.des_tipo_via,
       dir.num_principal,
@@ -176,8 +183,8 @@ export async function listAliadosCatalogs() {
     return withClient(async (client) => {
         const [bancos, tiposCuenta, generos] = await Promise.all([
             client.query('select id_banco as id, des_banco as nombre from "Creditos"."TBL_BANCOS" order by des_banco'),
-            client.query('select id_tipo_cuenta as id, des_tipo_cuenta as nombre from "Creditos"."TBL_TIPO_CUENTAS" order by des_tipo_cuenta'),
-            client.query('select cod_genero as id, des_genero as nombre from "Creditos"."TBL_GENEROS" order by des_genero')
+            client.query('select id_tipo_cuenta as id, des_tipo_cuenta as nombre from "Creditos"."TBL_TIPO_CUENTAS" where activo order by des_tipo_cuenta'),
+            client.query('select cod_genero as id, des_genero as nombre from "Creditos"."TBL_GENEROS" where activo order by des_genero')
         ]);
         return {
             bancos: bancos.rows,
@@ -219,7 +226,7 @@ export async function createAliado(input) {
             normalizeText(input.identificacion),
             normalizeText(input.primerNombre),
             nullableText(input.segundoNombre),
-            normalizeText(input.primerApellido),
+            normalizeText(input.primerApellido ?? ''),
             nullableText(input.segundoApellido),
             buildFullName(input),
             normalizeText(input.telefono),
@@ -253,6 +260,69 @@ export async function createAliado(input) {
             await upsertAliadoDireccion(client, created.rows[0].id_aliado, input.direccion);
         }
         const result = await client.query(`${aliadoSelect} where a.id_aliado = $1`, [created.rows[0].id_aliado]);
+        return mapAliado(result.rows[0]);
+    });
+}
+export async function updateAliado(id, input) {
+    return withClient(async (client) => {
+        const exists = await client.query('select 1 from "Creditos"."TBL_ALIADOS" where id_aliado = $1', [id]);
+        if (!exists.rowCount)
+            throw new SecurityError('El aliado no existe', 404);
+        const duplicate = await client.query('select 1 from "Creditos"."TBL_ALIADOS" where v_identificacion = $1 and id_aliado <> $2 limit 1', [normalizeText(input.identificacion), id]);
+        if (duplicate.rowCount)
+            throw new SecurityError('Ya existe otro aliado con esa identificacion', 409);
+        await client.query('begin');
+        try {
+            await client.query(`update "Creditos"."TBL_ALIADOS" set
+          v_identificacion = $2, v_primer_nombre = $3, v_seg_nombre = $4, v_primer_apell = $5, v_seg_apell = $6,
+          v_nombre_completo = $7, v_telefono = $8, v_correo = $9, fec_nacimiento = $10, v_logo_url = $11,
+          id_tip_identificacion = $12, id_banco = $13, id_tipo_cuenta = $14, v_num_cuenta = $15,
+          rl_id_tip_identificacion = $16, rl_identificacion = $17, rl_primer_nombre = $18, rl_seg_nombre = $19,
+          rl_primer_apell = $20, rl_seg_apell = $21, rl_genero = $22, rl_telefono = $23, rl_correo = $24, rl_id_ciudad = $25,
+          camara_numero = $26, camara_libro = $27, camara_id_ciudad = $28, camara_rees = $29, camara_runeol = $30,
+          id_estado = coalesce($31, id_estado), fec_actualizacion = now()
+        where id_aliado = $1`, [
+                id,
+                normalizeText(input.identificacion),
+                normalizeText(input.primerNombre),
+                nullableText(input.segundoNombre),
+                normalizeText(input.primerApellido ?? ''),
+                nullableText(input.segundoApellido),
+                buildFullName(input),
+                normalizeText(input.telefono),
+                normalizeText(input.correo),
+                input.fechaNacimiento || null,
+                nullableText(input.logoUrl),
+                input.idTipoIdentificacion,
+                input.idBanco ?? null,
+                input.idTipoCuenta ?? null,
+                nullableText(input.numeroCuenta),
+                input.representante?.idTipoIdentificacion ?? null,
+                nullableText(input.representante?.identificacion),
+                nullableText(input.representante?.primerNombre),
+                nullableText(input.representante?.segundoNombre),
+                nullableText(input.representante?.primerApellido),
+                nullableText(input.representante?.segundoApellido),
+                nullableText(input.representante?.genero),
+                nullableText(input.representante?.telefono),
+                nullableText(input.representante?.correo),
+                input.representante?.idCiudad ?? null,
+                nullableText(input.camara?.numero),
+                nullableText(input.camara?.libro),
+                input.camara?.idCiudad ?? null,
+                nullableText(input.camara?.rees),
+                nullableText(input.camara?.runeol),
+                input.idEstado ?? null
+            ]);
+            if (input.direccion)
+                await upsertAliadoDireccion(client, id, input.direccion);
+            await client.query('commit');
+        }
+        catch (error) {
+            await client.query('rollback');
+            throw error;
+        }
+        const result = await client.query(`${aliadoSelect} where a.id_aliado = $1`, [id]);
         return mapAliado(result.rows[0]);
     });
 }

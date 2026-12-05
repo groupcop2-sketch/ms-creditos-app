@@ -75,6 +75,8 @@ interface CreditoRow {
   tipo_tasa: string | null;
   val_tasa: string | null;
   val_cuota_estimada: string | null;
+  v_valor_credito: string | null;
+  v_estado_solicitud: string | null;
   estado: string | null;
   fec_radicacion: Date;
   documentos: number;
@@ -1075,7 +1077,9 @@ async function ensureCalendarioParamColumns(client: ClientLike) {
   `);
 }
 
-function parseLocalDate(value: string) {
+function parseLocalDate(value: string | Date) {
+  // pg returns `date` columns as Date (local midnight); request payloads send 'YYYY-MM-DD'.
+  if (value instanceof Date) return new Date(value.getFullYear(), value.getMonth(), value.getDate());
   const [year, month, day] = value.slice(0, 10).split('-').map(Number);
   return new Date(year, month - 1, day);
 }
@@ -1390,6 +1394,8 @@ function mapCredito(row: CreditoRow) {
     tipoTasa: row.tipo_tasa,
     tasa: row.val_tasa ? Number(row.val_tasa) : null,
     cuotaEstimada: row.val_cuota_estimada ? Number(row.val_cuota_estimada) : null,
+    valorCredito: row.v_valor_credito ? Number(row.v_valor_credito) : null,
+    estadoSolicitud: row.v_estado_solicitud,
     estado: row.estado,
     fechaRadicacion: row.fec_radicacion,
     documentos: Number(row.documentos ?? 0),
@@ -1814,6 +1820,7 @@ async function ensureCreditosExpedienteTables(client: ClientLike) {
   await ensureCreditoCuotasTable(client);
   await ensureCreditoPagosTable(client);
   await ensureCreditoPagoSoportesTable(client);
+  await ensureCreditoPagoAplicacionesTable(client);
   await ensureCreditoMovimientosContablesTable(client);
   await ensureCalendarioParamColumns(client);
   creditosExpedienteTablesEnsured = true;
@@ -1920,6 +1927,17 @@ export async function getCreditoExpediente(creditoId: number) {
        left join "Creditos"."TBL_USUARIOS" u on u.id_usuario = p.id_usuario
        where p.id_credito = $1
        order by p.fecha_pago desc, p.id_credito_pago desc`,
+      [creditoId]
+    );
+    const aplicaciones = await client.query<{
+      id_credito_pago: number; numero_cuota: number; valor_aplicado: string; mora_aplicada: string;
+      cargos_aplicados: string; interes_aplicado: string; capital_aplicado: string;
+    }>(
+      `select a.*, q.numero_cuota
+       from "Creditos"."TBL_CREDITO_PAGO_APLICACIONES" a
+       inner join "Creditos"."TBL_CREDITO_CUOTAS" q on q.id_credito_cuota = a.id_credito_cuota
+       where q.id_credito = $1
+       order by q.numero_cuota, a.id_credito_pago_aplicacion`,
       [creditoId]
     );
     const movimientosContables = await client.query<CreditoMovimientoContableRow>(
@@ -2172,7 +2190,15 @@ export async function getCreditoExpediente(creditoId: number) {
         soportes: Number(row.soportes ?? 0),
         soporteNombre: row.soporte_nombre,
         soporteMimeType: row.soporte_mime_type,
-        fechaRegistro: row.fec_creacion
+        fechaRegistro: row.fec_creacion,
+        aplicaciones: aplicaciones.rows.filter((a) => a.id_credito_pago === row.id_credito_pago).map((a) => ({
+          cuota: a.numero_cuota,
+          capital: Number(a.capital_aplicado),
+          interes: Number(a.interes_aplicado),
+          cargos: Number(a.cargos_aplicados),
+          mora: Number(a.mora_aplicada),
+          total: Number(a.valor_aplicado)
+        }))
       })),
       perfilCliente: perfil.rows[0] ? {
         portal: {
