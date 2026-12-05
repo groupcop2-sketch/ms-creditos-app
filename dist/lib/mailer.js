@@ -22,9 +22,11 @@ export async function sendMail(input) {
     const sendPromise = transporter.sendMail({
         from: env.SMTP_FROM || env.SMTP_USER,
         to: input.to,
+        cc: input.cc || undefined,
         subject: input.subject,
         html: input.html,
-        text: input.text
+        text: input.text,
+        attachments: input.attachments
     });
     try {
         await Promise.race([

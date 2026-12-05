@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import { pool } from '../../lib/db.js';
 import { env } from '../../config/env.js';
 import { SecurityError } from '../security/security.service.js';
 import { verificarIntegracionActiva } from '../financieras/financieras.service.js';
-import { uploadBase64ImageToS3, getS3BucketConfig, createS3FolderIfNotExists, sanitizeFolderName } from '../storage/s3.service.js';
+import { ensureSoportesClienteTables, insertSoporteCliente } from '../creditos/soportes-cliente.js';
+import { getS3IntegrationStatus, guardarImagenBase64OBase64, parseBase64Image, sanitizeFolderName } from '../storage/s3.service.js';
 // Memory cache for Jumio OAuth Bearer Token
 let cachedOAuthToken = null;
 export async function ensureJumioTable() {
@@ -349,11 +351,12 @@ export async function simularCompletarVerificacion(creditoId, decision = 'PASSED
 export async function obtenerConfiguracionJumio(creditoId, idFinanciera) {
     const status = await verificarIntegracionActiva('JUMIO', creditoId, idFinanciera);
     const datacenter = (status.ambiente === 'SANDBOX' ? 'us' : env.JUMIO_DATACENTER) || 'us';
-    const s3Config = getS3BucketConfig();
+    const s3Config = await getS3IntegrationStatus(creditoId, idFinanciera);
     return {
         jumioConfigurado: status.activa,
         datacenter,
         permiteCargaManual: true,
+        s3Activo: s3Config.activa,
         s3Bucket: s3Config.bucket,
         s3Region: s3Config.region,
         s3Arn: s3Config.arn,
@@ -362,8 +365,8 @@ export async function obtenerConfiguracionJumio(creditoId, idFinanciera) {
     };
 }
 /**
- * Stores manually uploaded identification documents and facial photo in AWS S3:
- * arn:aws:s3:::s3-demo-financiera-009040764532-us-east-2-an/{carpetaCredito}/
+ * Stores manually uploaded identification documents and facial photo in AWS S3 (when active)
+ * or as Base64 data URLs in Supabase (when AWS S3 is deactivated),
  * advancing the credit to stage 3 ('EN_ESTUDIO').
  */
 export async function guardarDocumentosManuales(input) {
@@ -377,20 +380,24 @@ export async function guardarDocumentosManuales(input) {
       coalesce(v_telefono_cliente, '') as v_telefono
      from "Creditos"."TBL_CREDITOS"
      where id_credito = $1
-     limit 1`, [creditoId]);
+       -- a portal client may only upload to their own credit (credits are linked by identification)
+       and ($2::int is null or v_identificacion_cliente = (
+         select v_identificacion from "Creditos"."TBL_CLIENTES_PORTAL" where id_cliente_portal = $2
+       ))
+     limit 1`, [creditoId, clienteId ?? null]);
     if (!creditoRes.rowCount) {
         throw new SecurityError(`Crédito con ID ${creditoId} no encontrado`, 404);
     }
     const credito = creditoRes.rows[0];
-    const internalRef = `DOC_S3_${creditoId}_${Date.now()}`;
+    const internalRef = `DOC_${creditoId}_${Date.now()}`;
     const now = new Date();
-    // 1. Obtener y asegurar la carpeta asociada al número del crédito en S3 (ej: CR-0001)
+    // 1. Obtener consecutivo del crédito y estado de integración S3
     const numeroCredito = (credito.consecutivo?.trim() || `CR-${credito.id_credito}`);
     const carpetaCredito = sanitizeFolderName(numeroCredito);
-    await createS3FolderIfNotExists(carpetaCredito);
-    // 2. Subir imágenes asociadas dentro de la carpeta del crédito en el bucket S3
-    const [s3Frente, s3Reverso, s3Rostro] = await Promise.all([
-        uploadBase64ImageToS3({
+    const s3Status = await getS3IntegrationStatus(creditoId);
+    // 2. Guardar imágenes: en S3 si está activada, o en Base64 en Supabase si está desactivada
+    const [frenteRes, reversoRes, rostroRes] = await Promise.all([
+        guardarImagenBase64OBase64({
             base64Data: documentoFrente,
             creditoId,
             numeroCredito,
@@ -398,7 +405,7 @@ export async function guardarDocumentosManuales(input) {
             fileNamePrefix: 'cedula_frente'
         }),
         documentoReverso
-            ? uploadBase64ImageToS3({
+            ? guardarImagenBase64OBase64({
                 base64Data: documentoReverso,
                 creditoId,
                 numeroCredito,
@@ -406,7 +413,7 @@ export async function guardarDocumentosManuales(input) {
                 fileNamePrefix: 'cedula_reverso'
             })
             : Promise.resolve(null),
-        uploadBase64ImageToS3({
+        guardarImagenBase64OBase64({
             base64Data: fotoRostro,
             creditoId,
             numeroCredito,
@@ -414,65 +421,59 @@ export async function guardarDocumentosManuales(input) {
             fileNamePrefix: 'foto_rostro'
         })
     ]);
-    const s3Config = getS3BucketConfig();
+    const isS3 = frenteRes.storage === 'AWS_S3';
     const datosDocumento = {
-        metodo: 'CARGA_MANUAL_S3',
-        almacenamiento: 'AWS_S3',
-        s3Bucket: s3Config.bucket,
-        s3Region: s3Config.region,
-        s3Arn: s3Config.arn,
-        s3Carpeta: carpetaCredito,
-        s3CarpetaUri: `s3://${s3Config.bucket}/${carpetaCredito}/`,
+        metodo: isS3 ? 'CARGA_MANUAL_S3' : 'CARGA_MANUAL_BASE64_SUPABASE',
+        almacenamiento: isS3 ? 'AWS_S3' : 'SUPABASE_BASE64',
+        s3Bucket: isS3 ? frenteRes.bucket : null,
+        s3Region: isS3 ? s3Status.region : null,
+        s3Arn: isS3 ? frenteRes.arn : null,
+        s3Carpeta: isS3 ? carpetaCredito : null,
+        s3CarpetaUri: isS3 ? `s3://${frenteRes.bucket}/${carpetaCredito}/` : null,
         tipoDocumento: tipoDocumento || 'CEDULA_CIUDADANIA',
         numeroDocumento: numeroDocumento || credito.v_num_identificacion,
-        documentoFrenteUrl: s3Frente.url,
-        documentoFrenteKey: s3Frente.key,
-        documentoFrenteArn: s3Frente.arn,
-        documentoReversoUrl: s3Reverso?.url || null,
-        documentoReversoKey: s3Reverso?.key || null,
-        documentoReversoArn: s3Reverso?.arn || null,
-        fotoRostroUrl: s3Rostro.url,
-        fotoRostroKey: s3Rostro.key,
-        fotoRostroArn: s3Rostro.arn,
+        documentoFrenteUrl: frenteRes.url,
+        documentoFrenteKey: frenteRes.key || null,
+        documentoFrenteArn: frenteRes.arn || null,
+        documentoReversoUrl: reversoRes?.url || null,
+        documentoReversoKey: reversoRes?.key || null,
+        documentoReversoArn: reversoRes?.arn || null,
+        fotoRostroUrl: rostroRes.url,
+        fotoRostroKey: rostroRes.key || null,
+        fotoRostroArn: rostroRes.arn || null,
         observaciones: observaciones || null,
         fechaCarga: now.toISOString(),
-        tamanoFrenteBytes: s3Frente.bytes,
-        tamanoReversoBytes: s3Reverso ? s3Reverso.bytes : 0,
-        tamanoRostroBytes: s3Rostro.bytes,
-        archivosS3: [
+        tamanoFrenteBytes: frenteRes.bytes,
+        tamanoReversoBytes: reversoRes ? reversoRes.bytes : 0,
+        tamanoRostroBytes: rostroRes.bytes,
+        archivos: [
             {
                 tipo: 'CEDULA_FRENTE',
-                carpeta: carpetaCredito,
-                bucket: s3Frente.bucket,
-                key: s3Frente.key,
-                url: s3Frente.url,
-                arn: s3Frente.arn,
-                bytes: s3Frente.bytes,
-                simulado: s3Frente.simulated
+                almacenamiento: frenteRes.storage,
+                bucket: frenteRes.bucket,
+                key: frenteRes.key,
+                url: frenteRes.url,
+                bytes: frenteRes.bytes
             },
-            ...(s3Reverso
+            ...(reversoRes
                 ? [
                     {
                         tipo: 'CEDULA_REVERSO',
-                        carpeta: carpetaCredito,
-                        bucket: s3Reverso.bucket,
-                        key: s3Reverso.key,
-                        url: s3Reverso.url,
-                        arn: s3Reverso.arn,
-                        bytes: s3Reverso.bytes,
-                        simulado: s3Reverso.simulated
+                        almacenamiento: reversoRes.storage,
+                        bucket: reversoRes.bucket,
+                        key: reversoRes.key,
+                        url: reversoRes.url,
+                        bytes: reversoRes.bytes
                     }
                 ]
                 : []),
             {
                 tipo: 'FOTO_ROSTRO',
-                carpeta: carpetaCredito,
-                bucket: s3Rostro.bucket,
-                key: s3Rostro.key,
-                url: s3Rostro.url,
-                arn: s3Rostro.arn,
-                bytes: s3Rostro.bytes,
-                simulado: s3Rostro.simulated
+                almacenamiento: rostroRes.storage,
+                bucket: rostroRes.bucket,
+                key: rostroRes.key,
+                url: rostroRes.url,
+                bytes: rostroRes.bytes
             }
         ]
     };
@@ -503,27 +504,79 @@ export async function guardarDocumentosManuales(input) {
             creditoId,
             clienteId || null,
             internalRef,
-            `S3_MANUAL_${Date.now()}`,
-            `WF_S3_${Date.now()}`,
+            `${isS3 ? 'S3' : 'SUPABASE'}_MANUAL_${Date.now()}`,
+            `WF_${isS3 ? 'S3' : 'SUPABASE'}_${Date.now()}`,
             JSON.stringify(datosDocumento)
         ]);
         idVerificacion = insertRes.rows[0].id_jumio_verificacion;
     }
-    // 4. Link S3 URL to TBL_CREDITO_DOCUMENTOS if a cédula/identidad slot exists
+    // 3b. Client identity files become reviewable supports for the "Validación documental" stage.
+    const identidad = [
+        ['CEDULA_FRENTE', documentoFrente],
+        ['CEDULA_REVERSO', documentoReverso],
+        ['FOTO_ROSTRO', fotoRostro]
+    ];
+    const soportesClient = await pool.connect();
     try {
-        await pool.query(`update "Creditos"."TBL_CREDITO_DOCUMENTOS"
-       set estado_documento = 'CARGADO',
-           v_archivo_url = $1,
-           fec_actualizacion = now()
-       where id_credito = $2
+        await soportesClient.query('begin');
+        await ensureSoportesClienteTables(soportesClient);
+        // A new upload replaces the previous identity files of this credit.
+        await soportesClient.query(`delete from "Creditos"."TBL_CREDITO_SOPORTES_CLIENTE"
+       where id_credito = $1 and tipo in ('CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO')`, [creditoId]);
+        for (const [tipo, data] of identidad) {
+            if (!data)
+                continue;
+            const parsed = parseBase64Image(data);
+            await insertSoporteCliente(soportesClient, {
+                creditoId,
+                tipo,
+                nombre: `${tipo.toLowerCase()}.${parsed.extension}`,
+                mimeType: parsed.mimeType,
+                buffer: parsed.buffer
+            });
+        }
+        await soportesClient.query('commit');
+    }
+    catch (error) {
+        await soportesClient.query('rollback');
+        throw error;
+    }
+    finally {
+        soportesClient.release();
+    }
+    // 4. Link URL to TBL_CREDITO_DOCUMENTOS and save to TBL_CREDITO_DOCUMENTO_ARCHIVOS
+    try {
+        const docSlots = await pool.query(`select cd.id_credito_documento, d.des_documento
+       from "Creditos"."TBL_CREDITO_DOCUMENTOS" cd
+       inner join "Creditos"."TBL_DOCUMENTOS_CREDITO" d on d.id_documento_credito = cd.id_documento_credito
+       where cd.id_credito = $1
          and (
-           id_documento_credito in (
-             select id_documento_credito from "Creditos"."TBL_DOCUMENTOS_CREDITO"
-             where upper(des_documento) like '%CEDULA%'
-                or upper(des_documento) like '%IDENTIDAD%'
-                or upper(des_documento) like '%DOCUMENTO%'
-           )
-         )`, [s3Frente.url, creditoId]);
+           upper(d.des_documento) like '%CEDULA%'
+           or upper(d.des_documento) like '%IDENTIDAD%'
+           or upper(d.des_documento) like '%DOCUMENTO%'
+         )
+       order by cd.id_credito_documento asc`, [creditoId]);
+        for (const slot of docSlots.rows) {
+            await pool.query(`update "Creditos"."TBL_CREDITO_DOCUMENTOS"
+         set estado_documento = 'CARGADO',
+             v_archivo_url = $1,
+             fec_actualizacion = now()
+         where id_credito_documento = $2`, [frenteRes.url, slot.id_credito_documento]);
+            const parsed = parseBase64Image(documentoFrente);
+            const hash = crypto.createHash('sha256').update(parsed.buffer).digest('hex');
+            await pool.query(`insert into "Creditos"."TBL_CREDITO_DOCUMENTO_ARCHIVOS" (
+          id_credito_documento, nombre_archivo, mime_type, tamano_bytes, contenido,
+          hash_archivo, id_usuario, observacion
+        ) values ($1, $2, $3, $4, $5, $6, null, $7)`, [
+                slot.id_credito_documento,
+                `cedula_frente.${parsed.extension}`,
+                parsed.mimeType,
+                parsed.buffer.length,
+                parsed.buffer,
+                hash,
+                `Carga manual de documento (${isS3 ? 'AWS S3' : 'Supabase Base64'})`
+            ]);
+        }
     }
     catch (docErr) {
         console.warn('No se pudo actualizar TBL_CREDITO_DOCUMENTOS:', docErr.message);
@@ -536,9 +589,11 @@ export async function guardarDocumentosManuales(input) {
     try {
         await pool.query(`insert into "Creditos"."TBL_CREDITO_HISTORIAL" (
         id_credito, accion, estado_anterior, estado_nuevo, observacion, id_usuario
-      ) values ($1, 'VALIDACION_BIOMETRICA_S3', 'VALIDACION', 'ESTUDIO', $2, null)`, [
+      ) values ($1, 'VALIDACION_BIOMETRICA', 'VALIDACION', 'ESTUDIO', $2, null)`, [
             creditoId,
-            `Carga manual de documentos y rostro guardada en carpeta S3: '${carpetaCredito}/' del bucket ${s3Config.bucket}. Solicitud avanzada a estudio de crédito.`
+            isS3
+                ? `Carga manual de documentos y rostro guardada en carpeta S3: '${carpetaCredito}/' del bucket ${frenteRes.bucket}. Solicitud avanzada a estudio de crédito.`
+                : `Carga manual de documentos y rostro guardada con URLs base64 en Supabase (AWS S3 desactivada). Solicitud avanzada a estudio de crédito.`
         ]);
     }
     catch (histErr) {
@@ -546,21 +601,18 @@ export async function guardarDocumentosManuales(input) {
     }
     return {
         success: true,
-        message: `Documentos e identidad facial registrados correctamente en la carpeta '${carpetaCredito}/' de AWS S3. Tu solicitud ha pasado a estudio de crédito.`,
+        message: isS3
+            ? `Documentos e identidad facial registrados correctamente en la carpeta '${carpetaCredito}/' de AWS S3. Tu solicitud ha pasado a estudio de crédito.`
+            : `Documentos e identidad facial registrados correctamente en Supabase en formato Base64. Tu solicitud ha pasado a estudio de crédito.`,
         idVerificacion,
         creditoId,
         estado: 'APROBADO',
         decision: 'PASSED',
-        s3: {
-            bucket: s3Config.bucket,
-            arn: s3Config.arn,
-            region: s3Config.region,
-            carpeta: carpetaCredito,
-            archivos: {
-                frente: s3Frente.url,
-                reverso: s3Reverso?.url || null,
-                rostro: s3Rostro.url
-            }
+        almacenamiento: isS3 ? 'AWS_S3' : 'SUPABASE_BASE64',
+        archivos: {
+            frente: frenteRes.url,
+            reverso: reversoRes?.url || null,
+            rostro: rostroRes.url
         }
     };
 }

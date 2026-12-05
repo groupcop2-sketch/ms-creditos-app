@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { env } from '../../config/env.js';
+import { assertAprobacionEmpresa } from '../creditos/visacion.js';
+import { requirePermisoEtapa } from '../creditos/permisos-etapa.js';
 import { crearSobreCredito, getCombinedSignedPdf, getDocumentoPdf, getSobreDetalle, listarSobres, procesarDocuSignWebhook, transicionarEstadoSobre } from './docusign.service.js';
 function requirePermission(permission) {
     return async (request, reply) => {
@@ -68,8 +70,9 @@ export async function docusignRoutes(app) {
         return getSobreDetalle(params.envelopeId);
     });
     // Create & Send new Envelope for a credit (Pagaré + Contrato)
-    app.post('/envelopes', { preHandler: [app.authenticate, requirePermission('creditos:create')] }, async (request) => {
+    app.post('/envelopes', { preHandler: [app.authenticate, requirePermission('creditos:create'), requirePermisoEtapa('creditos:etapa-visacion')] }, async (request) => {
         const body = crearSobreSchema.parse(request.body);
+        await assertAprobacionEmpresa(body.creditoId, 'enviar documentos a firma del cliente');
         const user = request.user;
         return crearSobreCredito({
             ...body,

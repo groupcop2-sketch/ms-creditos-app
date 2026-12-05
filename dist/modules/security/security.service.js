@@ -44,14 +44,14 @@ async function withClient(runner) {
         client.release();
     }
 }
-async function getActiveStateId(client = pool) {
+export async function getActiveStateId(client = pool) {
     const result = await client.query('select id_estado from "Creditos"."TBL_ESTADOS" where lower(v_descripcion) = $1 limit 1', ['activo']);
     if (!result.rowCount) {
         throw new SecurityError('No existe el estado Activo en la tabla TBL_ESTADOS', 500);
     }
     return result.rows[0].id_estado;
 }
-async function ensureModule(client, name, description) {
+export async function ensureModule(client, name, description) {
     const existing = await client.query('select id_modulo from "Creditos"."TBL_MODULOS" where lower(v_nom_modulo) = lower($1) limit 1', [name]);
     if (existing.rowCount) {
         return existing.rows[0].id_modulo;
@@ -59,7 +59,7 @@ async function ensureModule(client, name, description) {
     const created = await client.query('insert into "Creditos"."TBL_MODULOS" (v_nom_modulo, v_desc_modulo, fec_creacion) values ($1, $2, now()) returning id_modulo', [name, description]);
     return created.rows[0].id_modulo;
 }
-async function ensureSubmodule(client, moduleId, name, description, link) {
+export async function ensureSubmodule(client, moduleId, name, description, link) {
     const existing = await client.query('select id_sub_modulo from "Creditos"."TBL_SUB_MODULOS" where lower(v_nom_sub_modulo) = lower($1) and id_modulo = $2 limit 1', [name, moduleId]);
     if (existing.rowCount) {
         return existing.rows[0].id_sub_modulo;
@@ -324,18 +324,36 @@ export async function replaceRolePermissions(roleId, permissionIds) {
             throw new SecurityError('Debes enviar al menos un permiso', 400);
         }
         const catalog = await ensureSecurityCatalog();
-        await client.query('delete from "Creditos"."TBL_ROL_SUBMODULO_PERMISO" where id_rol = $1', [roleId]);
         const permissionLookup = await client.query('select id_permiso, v_nom_permiso, v_desc_rol from "Creditos"."TBL_PERMISOS" where id_permiso = any($1::int[])', [uniquePermissionIds]);
         if (permissionLookup.rowCount !== uniquePermissionIds.length) {
             throw new SecurityError('Uno o mas permisos no existen', 404);
         }
-        for (const permission of permissionLookup.rows) {
-            const prefix = permission.v_nom_permiso.split(':')[0];
-            const submoduleId = catalog.submodules[prefix];
-            if (!submoduleId) {
-                throw new SecurityError(`No existe submodulo de seguridad para el permiso ${permission.v_nom_permiso}`, 409);
+        // Non-security permissions (e.g. creditos:*) reuse the submodule they are already assigned under.
+        // Looked up before the delete below, which could remove the only existing assignment.
+        const otherSubmodules = await client.query(`select distinct on (split_part(p.v_nom_permiso, ':', 1))
+         split_part(p.v_nom_permiso, ':', 1) as prefix, rsp.id_sub_modulo, rsp.v_nom_submodulo
+       from "Creditos"."TBL_ROL_SUBMODULO_PERMISO" rsp
+       inner join "Creditos"."TBL_PERMISOS" p on p.id_permiso = rsp.id_permiso
+       order by split_part(p.v_nom_permiso, ':', 1), rsp.id_sub_modulo`);
+        const submoduleByPrefix = new Map(otherSubmodules.rows.map((row) => [row.prefix, row]));
+        await client.query('begin');
+        try {
+            await client.query('delete from "Creditos"."TBL_ROL_SUBMODULO_PERMISO" where id_rol = $1', [roleId]);
+            for (const permission of permissionLookup.rows) {
+                const prefix = permission.v_nom_permiso.split(':')[0];
+                const securityId = catalog.submodules[prefix];
+                const other = submoduleByPrefix.get(prefix);
+                const submoduleId = securityId ?? other?.id_sub_modulo;
+                if (!submoduleId) {
+                    throw new SecurityError(`No existe submodulo para el permiso ${permission.v_nom_permiso}`, 409);
+                }
+                await client.query('insert into "Creditos"."TBL_ROL_SUBMODULO_PERMISO" (v_nom_submodulo, id_rol, id_sub_modulo, id_estado, id_permiso) values ($1, $2, $3, $4, $5)', [securityId ? prefix : other.v_nom_submodulo, roleId, submoduleId, catalog.activeStateId, permission.id_permiso]);
             }
-            await client.query('insert into "Creditos"."TBL_ROL_SUBMODULO_PERMISO" (v_nom_submodulo, id_rol, id_sub_modulo, id_estado, id_permiso) values ($1, $2, $3, $4, $5)', [prefix, roleId, submoduleId, catalog.activeStateId, permission.id_permiso]);
+            await client.query('commit');
+        }
+        catch (error) {
+            await client.query('rollback');
+            throw error;
         }
         return { updated: true };
     });
@@ -352,7 +370,7 @@ export async function listPermissions() {
 }
 export async function listIdentificationTypes() {
     return withClient(async (client) => {
-        const result = await client.query('select id_tip_identificacion, v_des_identificacion, v_sigla_identificacion, v_cod_dane from "Creditos"."TBL_TIP_IDENTIFICACIONES" order by v_sigla_identificacion');
+        const result = await client.query('select id_tip_identificacion, v_des_identificacion, v_sigla_identificacion, v_cod_dane from "Creditos"."TBL_TIP_IDENTIFICACIONES" where activo order by v_sigla_identificacion');
         return result.rows.map((type) => ({
             id: type.id_tip_identificacion,
             descripcion: type.v_des_identificacion,

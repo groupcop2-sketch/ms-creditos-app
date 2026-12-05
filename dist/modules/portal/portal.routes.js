@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { SecurityError } from '../security/security.service.js';
-import { confirmPortalEmail, completePortalLaborProfile, crearSolicitudPortalCredito, getPortalClientById, listPortalCatalogs, listPortalCreditos, listPortalProductosCredito, loginPortalClient, requestPortalPasswordReset, registerPortalClient, resetPortalPassword, simularPortalCredito, simularPortalCreditoPublico } from './portal.service.js';
+import { confirmPortalEmail, completePortalLaborProfile, crearSolicitudPortalCredito, listSoportesPortal, subirSoportePortal, getPortalClientById, listPortalCatalogs, listPortalCreditos, listPortalProductosCredito, loginPortalClient, requestPortalPasswordReset, registerPortalClient, resetPortalPassword, simularPortalCredito, simularPortalCreditoPublico } from './portal.service.js';
 const registerSchema = z.object({
     identificacion: z.string().trim().min(4),
     primerNombre: z.string().trim().min(1),
@@ -47,6 +47,17 @@ const creditoPortalSchema = z.object({
     montoSolicitado: z.coerce.number().positive(),
     plazo: z.coerce.number().int().positive(),
     codigoVendedor: z.string().trim().nullable().optional()
+});
+const solicitudPortalSchema = creditoPortalSchema.extend({
+    modalidad: z.enum(['EFECTIVO', 'COMPRA_CARTERA', 'MIXTO']).default('EFECTIVO'),
+    comprasCartera: z
+        .array(z.object({
+        entidad: z.string().trim().min(2).max(160),
+        valor: z.coerce.number().positive(),
+        archivo: z.object({ nombre: z.string().min(1).max(240), mimeType: z.string().min(3).max(120), base64: z.string().min(10) })
+    }))
+        .max(5)
+        .default([])
 });
 const simulacionPublicaSchema = z.object({
     idProductoCredito: z.coerce.number().int().positive(),
@@ -117,6 +128,21 @@ export async function portalRoutes(app) {
         const user = request.user;
         return listPortalCreditos(user.clienteId);
     });
+    app.get('/creditos/:id/soportes', { preHandler: [authenticatePortal] }, async (request) => {
+        const user = request.user;
+        const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        return listSoportesPortal(user.clienteId, params.id);
+    });
+    app.post('/creditos/:id/soportes', { preHandler: [authenticatePortal] }, async (request) => {
+        const user = request.user;
+        const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        const body = z.object({
+            tipo: z.enum(['CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO', 'CERTIFICADO_COMPRA_CARTERA']),
+            idCompraCartera: z.coerce.number().int().positive().nullish(),
+            archivo: z.object({ nombre: z.string().min(1).max(240), mimeType: z.string().min(3).max(120), base64: z.string().min(10) })
+        }).parse(request.body);
+        return subirSoportePortal(user.clienteId, params.id, body);
+    });
     app.post('/simular', { preHandler: [authenticatePortal] }, async (request) => {
         const user = request.user;
         const cliente = await getPortalClientById(user.clienteId);
@@ -130,7 +156,7 @@ export async function portalRoutes(app) {
         const cliente = await getPortalClientById(user.clienteId);
         if (!cliente.perfilCompleto)
             return replyProfileRequired();
-        const body = creditoPortalSchema.parse(request.body);
+        const body = solicitudPortalSchema.parse(request.body);
         return crearSolicitudPortalCredito(user.clienteId, body);
     });
 }

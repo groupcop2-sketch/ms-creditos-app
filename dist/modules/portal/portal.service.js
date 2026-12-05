@@ -6,6 +6,7 @@ import { pool } from '../../lib/db.js';
 import { createCredito, simularCredito } from '../creditos/creditos.service.js';
 import { SecurityError } from '../security/security.service.js';
 import { iniciarVerificacionJumio } from '../jumio/jumio.service.js';
+import { decodeArchivo, guardarModalidadCredito, listSoportesCliente, subirSoporteCliente, validarModalidad } from '../creditos/soportes-cliente.js';
 function nullableText(value) {
     const normalized = value?.trim();
     return normalized || null;
@@ -58,8 +59,8 @@ async function getActiveStateId() {
 }
 export async function listPortalCatalogs() {
     const [tiposIdentificacion, tiposContrato, empresas, cargos] = await Promise.all([
-        pool.query('select id_tip_identificacion as id, v_sigla_identificacion as sigla, v_des_identificacion as descripcion from "Creditos"."TBL_TIP_IDENTIFICACIONES" order by v_des_identificacion'),
-        pool.query('select id_tipo_contrato as id, des_tipo_contrato as nombre from "Creditos"."TBL_TIPO_CONTRATO" order by des_tipo_contrato'),
+        pool.query('select id_tip_identificacion as id, v_sigla_identificacion as sigla, v_des_identificacion as descripcion from "Creditos"."TBL_TIP_IDENTIFICACIONES" where activo order by v_des_identificacion'),
+        pool.query('select id_tipo_contrato as id, des_tipo_contrato as nombre from "Creditos"."TBL_TIPO_CONTRATO" where activo order by des_tipo_contrato'),
         pool.query('select id_empresa as id, v_codigo as codigo, v_razon_social as nombre from "Creditos"."TBL_EMPRESAS" order by v_razon_social'),
         pool.query('select id_cargo as id, des_cargo as nombre from "Creditos"."TBL_CARGOS" where id_estado is null or id_estado = 1 order by des_cargo').catch(() => ({ rows: [] }))
     ]);
@@ -439,6 +440,9 @@ export async function simularPortalCredito(clienteId, input) {
     return simularCredito(input);
 }
 export async function crearSolicitudPortalCredito(clienteId, input) {
+    // Validate mode and files before creating the credit so a bad upload never leaves a half-created request.
+    validarModalidad(input.modalidad, input.montoSolicitado, input.comprasCartera);
+    input.comprasCartera.forEach((item) => decodeArchivo(item.archivo));
     const cliente = await getPortalClientById(clienteId);
     const comercial = nullableText(input.codigoVendedor)
         ? await findComercialByCode(input.codigoVendedor)
@@ -455,6 +459,7 @@ export async function crearSolicitudPortalCredito(clienteId, input) {
         montoSolicitado: input.montoSolicitado,
         plazo: input.plazo
     });
+    await guardarModalidadCredito(nuevoCredito.id, input.modalidad, input.montoSolicitado, input.comprasCartera);
     // Automatically initialize Jumio verification session for the new credit
     let jumioData = null;
     try {
@@ -467,6 +472,24 @@ export async function crearSolicitudPortalCredito(clienteId, input) {
         ...nuevoCredito,
         jumio: jumioData
     };
+}
+/** Credits belong to a portal client through the identification number (same rule as listPortalCreditos). */
+export async function assertCreditoDelCliente(clienteId, creditoId) {
+    const cliente = await getPortalClientById(clienteId);
+    const result = await pool.query('select 1 from "Creditos"."TBL_CREDITOS" where id_credito = $1 and v_identificacion_cliente = $2', [creditoId, cliente.identificacion]);
+    if (!result.rowCount)
+        throw new SecurityError('Solicitud no encontrada', 404);
+}
+export async function listSoportesPortal(clienteId, creditoId) {
+    await assertCreditoDelCliente(clienteId, creditoId);
+    const data = await listSoportesCliente(creditoId);
+    // The client does not need to know which analyst reviewed each file.
+    return { ...data, soportes: data.soportes.map(({ revisadoPor: _revisadoPor, ...item }) => item) };
+}
+export async function subirSoportePortal(clienteId, creditoId, input) {
+    await assertCreditoDelCliente(clienteId, creditoId);
+    await subirSoporteCliente(creditoId, input);
+    return listSoportesPortal(clienteId, creditoId);
 }
 async function findComercialByCode(codigo) {
     const result = await pool.query(`select id_comercial, v_nombre_completo
