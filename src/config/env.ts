@@ -56,7 +56,8 @@ const envSchema = z.object({
   SUPERADMIN_USUARIOS: z.string().optional(),
   SMTP_HOST: z.string().optional(),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
-  SMTP_SECURE: z.coerce.boolean().default(false),
+  // z.coerce.boolean() turns the text 'false' into true; only 'true' or '1' enable direct SSL (port 465).
+  SMTP_SECURE: z.string().optional().transform((v) => ['true', '1'].includes((v ?? '').trim().toLowerCase())),
   SMTP_USER: z.string().optional(),
   SMTP_PASS: z.string().optional(),
   SMTP_FROM: z.string().optional(),
