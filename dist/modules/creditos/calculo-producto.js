@@ -18,7 +18,9 @@ export function calcularProducto(monto, plazo, rows, smlmv, iva, tasaAprobada) {
     const intereses = rows.filter(r => key(r.nombre).includes('INTERES CORRIENTE'));
     if (intereses.length !== 1 || numeric(intereses[0].porcentaje) == null)
         throw new Error('El producto debe tener un unico atributo de INTERES CORRIENTE con porcentaje mensual');
-    const tasa = tasaAprobada ?? Number(intereses[0].porcentaje);
+    // A flat total interest (INTERES_TOTAL_CREDITO, e.g. MTB) is already in the credit value: never charge interest on top of it.
+    const interesPlano = rows.some(r => r.formula_codigo === 'INTERES_TOTAL_CREDITO' && key(r.tipo_atributo).trim() === 'CREDITO');
+    const tasa = interesPlano ? 0 : tasaAprobada ?? Number(intereses[0].porcentaje);
     if (!Number.isFinite(tasa) || tasa < 0)
         throw new Error('La tasa de interes mensual configurada es invalida');
     const rate = tasa / 100;
@@ -102,7 +104,6 @@ export function calcularProducto(monto, plazo, rows, smlmv, iva, tasaAprobada) {
     // Flat interest financed as a charge (formula INTERES_TOTAL_CREDITO, e.g. MTB): the plan shows it as interest
     // spread evenly over the installments, and the balance as principal only. Installment amounts do not change.
     const interesFlat = money(atributos.filter(a => a.sumaAlCredito && rows.find(r => r.id_producto_atributo === a.id)?.formula_codigo === 'INTERES_TOTAL_CREDITO').reduce((s, a) => s + a.valorCalculado, 0));
-    // shortcut: with a corriente rate too, early capital may go negative; fine while no product combines both.
     const parteFlat = (index) => index === plazo - 1 ? money(interesFlat - money(interesFlat / plazo) * (plazo - 1)) : money(interesFlat / plazo);
     let saldo = valorCredito;
     let flatPendiente = interesFlat;
