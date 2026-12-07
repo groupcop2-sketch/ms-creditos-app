@@ -24,12 +24,7 @@ import {
   getFianza,
   createFianza,
   updateFianza,
-  deleteFianza,
-  listParametrosFinancieros,
-  getParametroFinanciero,
-  createParametroFinanciero,
-  updateParametroFinanciero,
-  deleteParametroFinanciero
+  deleteFianza
 } from './configuracion-financiera.service.js';
 
 const bancoSchema = z.object({
@@ -237,57 +232,6 @@ export async function configuracionFinancieraRoutes(app: FastifyInstance) {
   app.delete('/fianzas/:id', async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
     const id = parseInt(request.params.id, 10);
     await deleteFianza(id);
-    return reply.code(204).send();
-  });
-
-  // ==========================================
-  // 6. TIPOS DE SALARIOS Y PARÁMETROS (SMMLV, IVA - Screenshot 3)
-  // ==========================================
-  app.get('/salarios', async (request: FastifyRequest<{ Querystring: { search?: string; tipo?: 'SALARIOS' | 'IVA' | 'TODOS' } }>, reply: FastifyReply) => {
-    const list = await listParametrosFinancieros(request.query.search, request.query.tipo);
-    return reply.send(list);
-  });
-
-  app.get('/salarios/:id', async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const id = parseInt(request.params.id, 10);
-    const item = await getParametroFinanciero(id);
-    return reply.send(item);
-  });
-
-  app.post('/salarios', async (request: FastifyRequest, reply: FastifyReply) => {
-    const paramSchema = z.object({
-      codigo: z.string().min(1, 'El código es requerido'),
-      nombre: z.string().min(1, 'El nombre es requerido'),
-      valor: z.coerce.number(),
-      unidad: z.enum(['VALOR', 'PORCENTAJE']).default('VALOR'),
-      vigenciaDesde: z.string().optional(),
-      vigenciaHasta: z.string().nullable().optional(),
-      activo: z.boolean().optional().default(true)
-    });
-    const parsed = paramSchema.parse(request.body);
-    const created = await createParametroFinanciero(parsed);
-    return reply.code(201).send(created);
-  });
-
-  app.put('/salarios/:id', async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const id = parseInt(request.params.id, 10);
-    const paramSchema = z.object({
-      codigo: z.string().optional(),
-      nombre: z.string().optional(),
-      valor: z.coerce.number().optional(),
-      unidad: z.enum(['VALOR', 'PORCENTAJE']).optional(),
-      vigenciaDesde: z.string().optional(),
-      vigenciaHasta: z.string().nullable().optional(),
-      activo: z.boolean().optional()
-    });
-    const parsed = paramSchema.parse(request.body);
-    const updated = await updateParametroFinanciero(id, parsed);
-    return reply.send(updated);
-  });
-
-  app.delete('/salarios/:id', async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
-    const id = parseInt(request.params.id, 10);
-    await deleteParametroFinanciero(id);
     return reply.code(204).send();
   });
 }

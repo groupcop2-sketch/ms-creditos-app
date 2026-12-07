@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { SecurityError } from '../security/security.service.js';
-import { confirmPortalEmail, completePortalLaborProfile, crearSolicitudPortalCredito, listSoportesPortal, subirSoportePortal, getPortalClientById, listPortalCatalogs, listPortalCreditos, listPortalProductosCredito, loginPortalClient, requestPortalPasswordReset, registerPortalClient, resetPortalPassword, simularPortalCredito, simularPortalCreditoPublico } from './portal.service.js';
+import { confirmPortalEmail, completePortalLaborProfile, crearSolicitudPortalCredito, listSoportesPortal, responderPropuestaPortal, subirSoportePortal, getPortalClientById, listPortalCatalogs, listPortalCreditos, listPortalProductosCredito, loginPortalClient, requestPortalPasswordReset, registerPortalClient, resetPortalPassword, simularPortalCredito, simularPortalCreditoPublico } from './portal.service.js';
 const registerSchema = z.object({
     identificacion: z.string().trim().min(4),
     primerNombre: z.string().trim().min(1),
@@ -127,6 +127,12 @@ export async function portalRoutes(app) {
     app.get('/creditos', { preHandler: [authenticatePortal] }, async (request) => {
         const user = request.user;
         return listPortalCreditos(user.clienteId);
+    });
+    app.post('/creditos/:id/propuestas/:propuestaId/respuesta', { preHandler: [authenticatePortal] }, async (request) => {
+        const user = request.user;
+        const params = z.object({ id: z.coerce.number().int().positive(), propuestaId: z.coerce.number().int().positive() }).parse(request.params);
+        const body = z.object({ acepta: z.boolean(), comentario: z.string().max(1000).nullable().optional() }).parse(request.body);
+        return responderPropuestaPortal(user.clienteId, params.id, params.propuestaId, body.acepta, body.comentario ?? null);
     });
     app.get('/creditos/:id/soportes', { preHandler: [authenticatePortal] }, async (request) => {
         const user = request.user;

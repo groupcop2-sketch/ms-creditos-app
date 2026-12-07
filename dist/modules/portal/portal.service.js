@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { env } from '../../config/env.js';
 import { sendMail } from '../../lib/mailer.js';
 import { pool } from '../../lib/db.js';
-import { createCredito, simularCredito } from '../creditos/creditos.service.js';
+import { createCredito, propuestasPendientes, responderPropuestaCredito, simularCredito } from '../creditos/creditos.service.js';
 import { SecurityError } from '../security/security.service.js';
 import { iniciarVerificacionJumio } from '../jumio/jumio.service.js';
 import { decodeArchivo, guardarModalidadCredito, listSoportesCliente, subirSoporteCliente, validarModalidad } from '../creditos/soportes-cliente.js';
@@ -403,7 +403,9 @@ export async function listPortalCreditos(clienteId) {
      inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
      where c.v_identificacion_cliente = $1
      order by c.fec_radicacion desc, c.id_credito desc`, [cliente.identificacion]);
+    const pendientes = await propuestasPendientes(result.rows.map((row) => row.id_credito));
     const creditos = result.rows.map((row) => ({
+        propuesta: pendientes.get(row.id_credito) ?? null,
         id: row.id_credito,
         consecutivo: row.consecutivo,
         producto: row.producto,
@@ -499,4 +501,8 @@ async function findComercialByCode(codigo) {
     if (!result.rowCount)
         throw new SecurityError('El codigo del vendedor no existe', 404);
     return result.rows[0];
+}
+export async function responderPropuestaPortal(clienteId, creditoId, propuestaId, acepta, comentario) {
+    await assertCreditoDelCliente(clienteId, creditoId);
+    return responderPropuestaCredito(creditoId, propuestaId, acepta, comentario);
 }

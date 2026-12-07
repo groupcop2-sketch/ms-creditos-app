@@ -375,7 +375,7 @@ function parseHtmlBlocks(html) {
     }
     return blocks.length ? blocks : [{ type: 'p', text: htmlToPdfText(html), align: 'left' }];
 }
-function wrapByWidth(text, font, size, maxWidth) {
+export function wrapByWidth(text, font, size, maxWidth) {
     const words = text.split(/\s+/).filter(Boolean);
     const lines = [];
     let line = '';

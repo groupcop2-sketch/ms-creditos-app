@@ -9,7 +9,10 @@
     "start": "node dist/index.js",
     "lint": "eslint .",
     "test:calculo": "node --import tsx --test scripts/test-calculo-producto.mjs",
-    "test:estudio": "node --import tsx --test scripts/test-estudio-credito.mjs"
+    "test:estudio": "node --import tsx --test scripts/test-estudio-credito.mjs",
+    "test:parametros": "node --import tsx --test scripts/test-parametros-financieros.mjs",
+    "test:certificados": "node --import tsx --test scripts/test-certificados.mjs",
+    "test:propuestas": "node --import tsx --test scripts/test-propuesta-condiciones.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1146.0",

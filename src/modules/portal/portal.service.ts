@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { env } from '../../config/env.js';
 import { sendMail } from '../../lib/mailer.js';
 import { pool } from '../../lib/db.js';
-import { createCredito, simularCredito } from '../creditos/creditos.service.js';
+import { createCredito, propuestasPendientes, responderPropuestaCredito, simularCredito } from '../creditos/creditos.service.js';
 import { SecurityError } from '../security/security.service.js';
 import { iniciarVerificacionJumio } from '../jumio/jumio.service.js';
 import {
@@ -600,7 +600,9 @@ export async function listPortalCreditos(clienteId: number) {
     [cliente.identificacion]
   );
 
+  const pendientes = await propuestasPendientes(result.rows.map((row) => row.id_credito));
   const creditos = result.rows.map((row) => ({
+    propuesta: pendientes.get(row.id_credito) ?? null,
     id: row.id_credito,
     consecutivo: row.consecutivo,
     producto: row.producto,
@@ -722,4 +724,9 @@ async function findComercialByCode(codigo: string) {
   );
   if (!result.rowCount) throw new SecurityError('El codigo del vendedor no existe', 404);
   return result.rows[0];
+}
+
+export async function responderPropuestaPortal(clienteId: number, creditoId: number, propuestaId: number, acepta: boolean, comentario: string | null) {
+  await assertCreditoDelCliente(clienteId, creditoId);
+  return responderPropuestaCredito(creditoId, propuestaId, acepta, comentario);
 }
