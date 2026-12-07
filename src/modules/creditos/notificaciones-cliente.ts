@@ -203,17 +203,32 @@ export async function notificarEtapaAprobadaCliente(aviso: { creditoId: number; 
   }
 }
 
-/** Tells the employer (pagaduría) that one of its employees requested a payroll credit. Never throws; logs the attempt. */
+/**
+ * New portal request: tells the employer (pagaduría) and the financiera that manages the credit.
+ * Financiera = the one linked to the credit's libranzera, else the only active one, else the libranzera's own email.
+ * Never throws; logs each attempt in the credit history.
+ */
 export async function notificarSolicitudPagaduria(creditoId: number) {
   try {
-    const c = await pool.query<{ consecutivo: string; nombre: string; identificacion: string; monto: string; plazo: number; cuota: string | null; producto: string | null; empresa: string | null; correo: string | null }>(
+    const c = await pool.query<{ consecutivo: string; nombre: string; identificacion: string; monto: string; plazo: number; cuota: string | null; producto: string | null; empresa: string | null; correo: string | null; financiera: string | null; correo_financiera: string | null }>(
       `select c.consecutivo, c.v_nombre_cliente as nombre, c.v_identificacion_cliente as identificacion, c.val_monto_solicitado as monto,
          c.num_plazo as plazo, c.val_cuota_estimada as cuota, p.nombre as producto, e.v_razon_social as empresa,
-         coalesce(nullif(trim(e.v_contacto_correo), ''), nullif(trim(e.v_correo), '')) as correo
+         coalesce(nullif(trim(e.v_contacto_correo), ''), nullif(trim(e.v_correo), '')) as correo,
+         coalesce(f.v_razon_social, l.v_razon_social) as financiera,
+         coalesce(nullif(trim(f.v_correo), ''), nullif(trim(l.v_correo), '')) as correo_financiera
        from "Creditos"."TBL_CREDITOS" c
        left join "Creditos"."TBL_EMPLEADOS_EMPRESA" emp on emp.id_empleado_empresa = c.id_empleado_empresa
        left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = coalesce(c.id_empresa, emp.id_empresa)
        left join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
+       left join "Creditos"."TBL_LIBRANZERAS" l on l.id_libranzera = c.id_libranzera
+       left join lateral (
+         select fi.v_razon_social, fi.v_correo from "Creditos"."TBL_FINANCIERA" fi
+         where fi.ind_activo is not false and nullif(trim(fi.v_correo), '') is not null
+           and (fi.id_libranzera = c.id_libranzera
+             or (fi.id_libranzera is null and (select count(*) from "Creditos"."TBL_FINANCIERA" x where x.ind_activo is not false) = 1))
+         order by (fi.id_libranzera = c.id_libranzera) desc nulls last
+         limit 1
+       ) f on true
        where c.id_credito = $1`, [creditoId]);
     const r = c.rows[0];
     if (!r) return { enviado: false, detalle: 'Crédito no encontrado' };
@@ -236,8 +251,29 @@ export async function notificarSolicitudPagaduria(creditoId: number) {
       </table>
       <p>La solicitud está en estudio. Les contactaremos para la visación cuando corresponda.</p>
     </div>`;
-    return await enviarYRegistrar(creditoId, r.correo, 'la pagaduría no tiene correo registrado', { subject, text, html },
+    const pagaduria = await enviarYRegistrar(creditoId, r.correo, 'la pagaduría no tiene correo registrado', { subject, text, html },
       ['CORREO_PAGADURIA_ENVIADO', 'CORREO_PAGADURIA_NO_ENVIADO'], `Aviso de nueva solicitud a la pagaduría ${r.empresa ?? ''}`.trim());
+
+    const equipo = r.financiera ?? 'de crédito';
+    const filasFinanciera: Array<[string, string]> = [...filas.slice(0, 3), ['Pagaduría', r.empresa ?? '—'], ...filas.slice(3)];
+    await enviarYRegistrar(creditoId, r.correo_financiera, 'la financiera no tiene correo registrado', {
+      subject,
+      text: [
+        `Equipo ${equipo},`, '',
+        'Se radicó una nueva solicitud de crédito desde el portal de clientes:', '',
+        ...filasFinanciera.map(([k, v]) => `${k}: ${v}`), '',
+        'Ingresa al módulo de créditos para iniciar su gestión.'
+      ].join('\n'),
+      html: `<div style="font-family:Arial,sans-serif;font-size:15px;color:#0f1a2a;max-width:560px">
+      <p>Equipo <strong>${esc(equipo)}</strong>,</p>
+      <p>Se radicó una nueva solicitud de crédito desde el portal de clientes:</p>
+      <table style="border-collapse:collapse;width:100%;margin:12px 0">
+        ${filasFinanciera.map(([k, v]) => `<tr><td style="padding:8px;border-bottom:1px solid #e4e7ec;color:#5a6577">${k}</td><td style="padding:8px;border-bottom:1px solid #e4e7ec"><strong>${esc(v)}</strong></td></tr>`).join('')}
+      </table>
+      <p>Ingresa al módulo de créditos para iniciar su gestión.</p>
+    </div>`
+    }, ['CORREO_FINANCIERA_ENVIADO', 'CORREO_FINANCIERA_NO_ENVIADO'], `Aviso de nueva solicitud a la financiera ${r.financiera ?? ''}`.trim());
+    return pagaduria;
   } catch (err) {
     return { enviado: false, detalle: err instanceof Error ? err.message : 'error' };
   }
