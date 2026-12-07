@@ -63,3 +63,63 @@ export async function notificarRechazoCliente(aviso) {
         return { enviado: false, detalle: err instanceof Error ? err.message : 'error' };
     }
 }
+const pesos = (n) => (n == null ? '—' : new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(n));
+/** Asks the client to review new conditions in the portal. Never throws; logs the attempt in the history. */
+export async function notificarPropuestaCliente(aviso) {
+    try {
+        const c = await pool.query('select consecutivo, v_nombre_cliente, v_correo_cliente from "Creditos"."TBL_CREDITOS" where id_credito = $1', [aviso.creditoId]);
+        const credito = c.rows[0];
+        if (!credito)
+            return { enviado: false, detalle: 'Crédito no encontrado' };
+        const correo = credito.v_correo_cliente?.trim();
+        let enviado = false;
+        let detalle;
+        if (!correo)
+            detalle = 'el cliente no tiene correo registrado';
+        else if (!isMailConfigured())
+            detalle = 'el servidor de correo (SMTP) no está configurado';
+        else {
+            const nombre = credito.v_nombre_cliente.split(' ')[0] || credito.v_nombre_cliente;
+            const portal = (await getUrlPortal())?.replace(/\/$/, '');
+            const filas = [
+                ['Valor a recibir', pesos(aviso.anterior.monto), pesos(aviso.nueva.monto)],
+                ['Plazo', `${aviso.anterior.plazo} meses`, `${aviso.nueva.plazo} meses`],
+                ['Cuota mensual', pesos(aviso.anterior.cuota), pesos(aviso.nueva.cuota)]
+            ];
+            const subject = `Crédito ${credito.consecutivo}: revisa y aprueba las nuevas condiciones`;
+            const text = [
+                `Hola ${nombre},`, '',
+                `Al estudiar tu solicitud de crédito ${credito.consecutivo} te proponemos estas condiciones:`, '',
+                ...filas.map(([k, a, n]) => `${k}: ${a} → ${n}`), '',
+                ...(aviso.observacion ? [`Nota del analista: ${aviso.observacion}`, ''] : []),
+                'Tu solicitud queda en espera hasta que aceptes o rechaces la propuesta.',
+                portal ? `Ingresa al portal para responder: ${portal}` : 'Ingresa al portal de clientes para responder.', '',
+                'Si tienes dudas, responde a este correo.'
+            ].join('\n');
+            const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#0f1a2a;max-width:560px">
+        <p>Hola ${esc(nombre)},</p>
+        <p>Al estudiar tu solicitud de crédito <strong>${esc(credito.consecutivo)}</strong> te proponemos estas condiciones:</p>
+        <table style="border-collapse:collapse;width:100%;margin:12px 0">
+          <tr><th style="text-align:left;padding:8px;border-bottom:1px solid #e4e7ec"></th><th style="text-align:right;padding:8px;border-bottom:1px solid #e4e7ec;color:#5a6577">Solicitado</th><th style="text-align:right;padding:8px;border-bottom:1px solid #e4e7ec">Propuesta</th></tr>
+          ${filas.map(([k, a, n]) => `<tr><td style="padding:8px;border-bottom:1px solid #e4e7ec">${k}</td><td style="text-align:right;padding:8px;border-bottom:1px solid #e4e7ec;color:#5a6577">${esc(a)}</td><td style="text-align:right;padding:8px;border-bottom:1px solid #e4e7ec"><strong>${esc(n)}</strong></td></tr>`).join('')}
+        </table>
+        ${aviso.observacion ? `<p style="margin:16px 0;padding:12px 16px;border-left:4px solid #14325c;background:#f1f3f6"><strong>Nota del analista:</strong> ${esc(aviso.observacion)}</p>` : ''}
+        <p>Tu solicitud queda en espera hasta que aceptes o rechaces la propuesta.</p>
+        <p>${portal ? `<a href="${esc(portal)}" style="display:inline-block;padding:10px 18px;background:#14325c;color:#fff;border-radius:6px;text-decoration:none">Revisar en el portal</a>` : 'Ingresa al portal de clientes para responder.'}</p>
+        <p style="color:#5a6577">Si tienes dudas, responde a este correo.</p>
+      </div>`;
+            try {
+                enviado = (await sendMail({ to: correo, subject, text, html })).sent;
+                detalle = enviado ? `enviado a ${correo}` : 'no se pudo enviar';
+            }
+            catch (err) {
+                detalle = `error al enviar: ${err instanceof Error ? err.message : 'desconocido'}`;
+            }
+        }
+        await pool.query(`insert into "Creditos"."TBL_CREDITO_HISTORIAL" (id_credito, accion, observacion, id_usuario) values ($1, $2, $3, $4)`, [aviso.creditoId, enviado ? 'CORREO_CLIENTE_ENVIADO' : 'CORREO_CLIENTE_NO_ENVIADO', `Propuesta de nuevas condiciones (correo ${detalle})`, aviso.usuarioId ?? null]).catch(() => undefined);
+        return { enviado, detalle };
+    }
+    catch (err) {
+        return { enviado: false, detalle: err instanceof Error ? err.message : 'error' };
+    }
+}

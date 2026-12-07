@@ -109,7 +109,27 @@ export async function createTipoCalculoCredito(input) {
         return mapFormulaCatalog(result.rows[0]);
     });
 }
-async function ensureParametrosFinancierosTable(client) {
+export async function updateTipoCalculoCredito(id, input) {
+    return withClient(async (client) => {
+        await ensureFormulaColumns(client);
+        const cfg = inferFormulaConfig(input);
+        if (cfg.operacion === 'PERSONALIZADA' || cfg.expresion) {
+            try {
+                evaluarExpresion(cfg.expresion ?? '', { BASE: 1, VALOR: 1, VALOR1: 1, VALOR2: 1, PLAZO: 1, PORCENTAJE: 1 }, true);
+            }
+            catch (error) {
+                throw new SecurityError(error instanceof Error ? error.message : 'Expresion invalida', 400);
+            }
+        }
+        const result = await client.query(`update "Creditos"."TBL_TIPOS_CALCULO_CREDITO" set des_tipo_calculo=$2, codigo=$3, base_calculo=$4, operacion=$5, requiere_valor=$6, requiere_valor2=$7, requiere_porcentaje=$8, aplica_minimo=$9, aplica_maximo=$10, expresion=$11, multiplica_por_plazo=$12
+       where id_tipo_calculo = $1
+       returning id_tipo_calculo as id, des_tipo_calculo as nombre, codigo, base_calculo, operacion, requiere_valor, requiere_valor2, requiere_porcentaje, aplica_minimo, aplica_maximo, activo, expresion, multiplica_por_plazo`, [id, input.nombre.trim(), cfg.codigo, cfg.baseCalculo, cfg.operacion, cfg.requiereValor, cfg.requiereValor2, cfg.requierePorcentaje, cfg.aplicaMinimo, cfg.aplicaMaximo, cfg.expresion, cfg.multiplicaPorPlazo]);
+        if (!result.rows[0])
+            throw new SecurityError('Fórmula no encontrada', 404);
+        return mapFormulaCatalog(result.rows[0]);
+    });
+}
+export async function ensureParametrosFinancierosTable(client) {
     await client.query(`
     create table if not exists "Creditos"."TBL_PARAMETROS_FINANCIEROS" (
       id_parametro_financiero serial primary key,
@@ -135,13 +155,6 @@ export async function listParametrosFinancieros() {
         await ensureParametrosFinancierosTable(client);
         const result = await client.query('select * from "Creditos"."TBL_PARAMETROS_FINANCIEROS" order by codigo, vigencia_desde desc');
         return result.rows.map(mapParametro);
-    });
-}
-export async function createParametroFinanciero(input) {
-    return withClient(async (client) => {
-        await ensureParametrosFinancierosTable(client);
-        const result = await client.query('insert into "Creditos"."TBL_PARAMETROS_FINANCIEROS" (codigo, nombre, valor, unidad, vigencia_desde, vigencia_hasta) values ($1,$2,$3,$4,$5,$6) returning *', [input.codigo.trim().toUpperCase(), input.nombre.trim(), input.valor, input.unidad, input.vigenciaDesde, input.vigenciaHasta ?? null]);
-        return mapParametro(result.rows[0]);
     });
 }
 async function ensureProductoConveniosTable(client) {

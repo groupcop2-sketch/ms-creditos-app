@@ -5,6 +5,7 @@ import { listCreditoEstudios, registrarEstudioCredito } from './estudio-credito.
 import { getSoporteClienteArchivo, listSoportesCliente, revisarSoporteCliente } from './soportes-cliente.js';
 import { getDocumentoAdicionalArchivo, listDocumentosAdicionales, subirDocumentoAdicional } from './documentos-adicionales.js';
 import { ensurePermisosEtapa, requirePermisoEtapa } from './permisos-etapa.js';
+import { TIPOS_CERTIFICADO } from './certificados.js';
 import { guardarCuentaEgreso, listCuentasEgreso, siguienteNumeroEgreso } from './egresos.js';
 import {
   enviarCartaVisacion, getAprobacionEmpresa, getAprobacionEmpresaArchivo, getDatosVisacion, getVisacionPdf, listVisaciones,
@@ -20,6 +21,12 @@ import {
   getCreditoDocumentoArchivo,
   getCreditoPagoSoporteArchivo,
   getCreditoExpediente,
+  getCertificadosCredito,
+  getCondicionesCredito,
+  simularPropuestaCredito,
+  crearPropuestaCredito,
+  anularPropuestaCredito,
+  generarCertificadoCredito,
   listOpcionesFondeo,
   listCreditoDocumentos,
   listCreditoEtapas,
@@ -206,6 +213,47 @@ export async function creditosRoutes(app: FastifyInstance) {
   app.get('/:id/expediente', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
     const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
     return getCreditoExpediente(params.id);
+  });
+
+  app.get('/:id/condiciones', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    return getCondicionesCredito(params.id);
+  });
+
+  const condicionesSchema = z.object({
+    monto: z.number().positive().max(1e12),
+    plazo: z.number().int().positive().max(600),
+    idFianzaCalificacion: z.number().int().positive().nullable().optional()
+  });
+
+  app.post('/:id/condiciones/simular', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    return simularPropuestaCredito(params.id, condicionesSchema.parse(request.body));
+  });
+
+  app.post('/:id/propuestas', { preHandler: [app.authenticate, requirePermission('creditos:create'), requirePermisoEtapa('creditos:etapa-estudio')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const body = condicionesSchema.extend({ observacion: z.string().max(1000).nullable().optional() }).parse(request.body);
+    const user = request.user as JwtUserPayload | undefined;
+    return crearPropuestaCredito(params.id, body, user?.sub ? Number(user.sub) : null);
+  });
+
+  app.post('/:id/propuestas/:propuestaId/anular', { preHandler: [app.authenticate, requirePermission('creditos:create'), requirePermisoEtapa('creditos:etapa-estudio')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive(), propuestaId: z.coerce.number().int().positive() }).parse(request.params);
+    const user = request.user as JwtUserPayload | undefined;
+    return anularPropuestaCredito(params.id, params.propuestaId, user?.sub ? Number(user.sub) : null);
+  });
+
+  app.get('/:id/certificados', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    return getCertificadosCredito(params.id);
+  });
+
+  app.post('/:id/certificados/:tipo', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int().positive(), tipo: z.enum(TIPOS_CERTIFICADO) }).parse(request.params);
+    const user = request.user as JwtUserPayload | undefined;
+    const file = await generarCertificadoCredito(params.id, params.tipo, user?.sub ? Number(user.sub) : null);
+    return reply.header('Content-Type', 'application/pdf').header('Content-Disposition', `inline; filename="${file.nombreArchivo}"`).send(file.pdf);
   });
 
   app.get('/:id/estudios', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {

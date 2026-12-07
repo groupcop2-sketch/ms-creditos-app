@@ -1,8 +1,8 @@
 import { calcularProducto, type AtributoCalculo } from './calculo-producto.js';
-import { hasEstudioCredito } from './estudio-credito.js';
-import { countSoportesClientePendientes } from './soportes-cliente.js';
+import { ensureCreditoEstudiosTable, hasEstudioCredito } from './estudio-credito.js';
+import { assertEtapaAbierta, countSoportesClientePendientes, esEtapaEstudio } from './soportes-cliente.js';
 import { ensureEgresosSchema, formatNumeroEgreso } from './egresos.js';
-import { notificarRechazoCliente } from './notificaciones-cliente.js';
+import { notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
 import { assertAprobacionEmpresa } from './visacion.js';
 import { assertPermisoEtapa } from './permisos-etapa.js';
 import crypto from 'node:crypto';
@@ -17,6 +17,9 @@ import {
   parseBase64Image
 } from '../storage/s3.service.js';
 import { contabilidadService } from '../contabilidad/contabilidad.service.js';
+import { getConfigPlataforma, getLogo } from '../plataforma/plataforma.service.js';
+import { aplicarFianza, montoMaximoPrestamo, type FianzaElegida } from './propuesta-condiciones.js';
+import { construirCertificadoPdf, evaluarCertificados, nombreArchivoCertificado, type TipoCertificado } from './certificados.js';
 
 interface CatalogRow {
   id: number;
@@ -53,6 +56,9 @@ export interface RegistrarLiquidacionDefinitivaInput {
 }
 
 interface CreditoRow {
+  fianza_porcentaje?: string | null;
+  fianza_nombre?: string | null;
+  id_fianza_calificacion?: number | null;
   id_credito: number;
   consecutivo: string;
   id_producto_credito: number;
@@ -1280,7 +1286,7 @@ async function construirLiquidacionDefinitiva(client: ClientLike, creditoId: num
   const montoAprobado = decision?.monto_aprobado ? Number(decision.monto_aprobado) : montoSolicitado;
   const plazo = decision?.plazo_aprobado ?? credito.num_plazo;
   const calculo = await calcularCreditoConfigurado(client, credito.id_producto_credito, montoAprobado, plazo,
-    decision?.tasa_aprobada != null ? Number(decision.tasa_aprobada) : null);
+    decision?.tasa_aprobada != null ? Number(decision.tasa_aprobada) : null, fianzaDeCredito(credito));
   const porcentajeIva = await getParametroFinanciero(client, 'IVA') ?? 19;
   const iva = roundMoney(calculo.atributos.filter(a => a.sumaAlCredito && a.aplicaIva)
     .reduce((total,a) => total + a.valorCalculado - a.valorCalculado / (1 + porcentajeIva / 100), 0));
@@ -1294,7 +1300,7 @@ async function generarCuotasDefinitivas(client: ClientLike, credito: CreditoRow,
   await ensureCreditoCuotasTable(client);
 
   const periodicidad = input.periodicidad ?? 'MENSUAL';
-  const liquidacionFinal = await client.query<{ valor_credito: string; tasa_mensual: string; plazo: number; plan_pagos: Array<{ cargos?: number }> }>(
+  const liquidacionFinal = await client.query<{ valor_credito: string; tasa_mensual: string; plazo: number; plan_pagos: Array<{ cargos?: number; capital?: number; interes?: number; saldoInicial?: number; saldoFinal?: number }> }>(
     `select valor_credito, tasa_mensual, plazo, plan_pagos
      from "Creditos"."TBL_CREDITO_LIQUIDACIONES_FINALES"
      where id_credito = $1 and estado = 'VIGENTE'
@@ -1308,6 +1314,8 @@ async function generarCuotasDefinitivas(client: ClientLike, credito: CreditoRow,
   const tasaPeriodo = periodicidad === 'QUINCENAL' ? tasaMensual / 2 : tasaMensual;
   const cuotaBase = roundMoney(calculateInstallment(principal, tasaPeriodo, plazo));
   const cargosPlan = liquidacionFinal.rows[0]?.plan_pagos ?? [];
+  // The liquidation plan already splits capital/interest (incl. flat interest such as MTB); reuse it when it matches.
+  const usarPlan = periodicidad === 'MENSUAL' && cargosPlan.length === plazo && cargosPlan.every((row) => row.capital != null && row.interes != null && row.saldoInicial != null && row.saldoFinal != null);
   const desembolsoDate = parseLocalDate(input.fechaDesembolso);
   const primeraCuotaDate = input.fechaPrimeraCuota
     ? parseLocalDate(input.fechaPrimeraCuota)
@@ -1319,7 +1327,7 @@ async function generarCuotasDefinitivas(client: ClientLike, credito: CreditoRow,
 
   await client.query('delete from "Creditos"."TBL_CREDITO_CUOTAS" where id_credito = $1', [credito.id_credito]);
 
-  let saldo = principal;
+  let saldo = usarPlan ? roundMoney(Number(cargosPlan[0].saldoInicial)) : principal;
   for (let index = 0; index < plazo; index += 1) {
     const base = addPeriods(primeraCuotaDate, index, periodicidad);
     const fechaCorte = adjustWeekend(dateWithDay(base, diaCorte), ajustarFinSemana);
@@ -1327,11 +1335,12 @@ async function generarCuotasDefinitivas(client: ClientLike, credito: CreditoRow,
     const fechaVencimiento = new Date(fechaPagoOportuno);
     fechaVencimiento.setDate(fechaVencimiento.getDate() + moraDespues);
 
-    const interes = roundMoney(saldo * tasaPeriodo);
-    const capital = index === plazo - 1 ? saldo : roundMoney(cuotaBase - interes);
+    const fila = usarPlan ? cargosPlan[index] : null;
+    const interes = fila ? roundMoney(Number(fila.interes)) : roundMoney(saldo * tasaPeriodo);
+    const capital = fila ? roundMoney(Number(fila.capital)) : index === plazo - 1 ? saldo : roundMoney(cuotaBase - interes);
     const cargosPorCuota = roundMoney(Number(cargosPlan[index]?.cargos ?? 0));
     const valorCuota = roundMoney(capital + interes + cargosPorCuota);
-    const saldoFinal = Math.max(0, roundMoney(saldo - capital));
+    const saldoFinal = fila ? roundMoney(Number(fila.saldoFinal)) : Math.max(0, roundMoney(saldo - capital));
 
     await client.query(
       `insert into "Creditos"."TBL_CREDITO_CUOTAS" (
@@ -1370,6 +1379,19 @@ async function generateCreditoConsecutivo(client: ClientLike) {
   return `CR-${String(result.rows[0]?.next_value ?? 1).padStart(6, '0')}`;
 }
 
+export type EstadoGrupo = 'PROCESO' | 'APROBADA' | 'DESEMBOLSADA' | 'PAGADA' | 'RECHAZADA';
+const ESTADOS_SOLICITUD: Record<string, [string, EstadoGrupo]> = {
+  SOLICITADO: ['Solicitado', 'PROCESO'], EN_ESTUDIO: ['En estudio', 'PROCESO'], EN_PROCESO: ['En proceso', 'PROCESO'], EN_APROBACION: ['En aprobación', 'PROCESO'],
+  DEVUELTO: ['Devuelto', 'PROCESO'], APROBADO: ['Aprobado', 'APROBADA'], DESEMBOLSADO: ['Desembolsado', 'DESEMBOLSADA'], PAGADO: ['Pagado', 'PAGADA'],
+  RECHAZADO: ['Rechazado', 'RECHAZADA'], ANULADO: ['Anulado', 'RECHAZADA']
+};
+/** Label and group of the credit's real state (v_estado_solicitud); unknown states count as in process. */
+export function estadoSolicitudDe(valor: string | null) {
+  const clave = (valor || 'SOLICITADO').toUpperCase();
+  const [texto, grupo] = ESTADOS_SOLICITUD[clave] ?? [clave.charAt(0) + clave.slice(1).toLowerCase().replace(/_/g, ' '), 'PROCESO'];
+  return { estadoTexto: texto, estadoGrupo: grupo };
+}
+
 function mapCredito(row: CreditoRow) {
   return {
     id: row.id_credito,
@@ -1396,6 +1418,7 @@ function mapCredito(row: CreditoRow) {
     cuotaEstimada: row.val_cuota_estimada ? Number(row.val_cuota_estimada) : null,
     valorCredito: row.v_valor_credito ? Number(row.v_valor_credito) : null,
     estadoSolicitud: row.v_estado_solicitud,
+    ...estadoSolicitudDe(row.v_estado_solicitud),
     estado: row.estado,
     fechaRadicacion: row.fec_radicacion,
     documentos: Number(row.documentos ?? 0),
@@ -1446,7 +1469,7 @@ export async function listCreditos() {
   });
 }
 
-async function calcularCreditoConfigurado(client: ClientLike, productoId: number, monto: number, plazo: number, tasaAprobada?: number | null) {
+async function contextoCalculo(client: ClientLike, productoId: number) {
   const result = await client.query<AtributoCalculo>(
     `select a.*, ta.des_tipo_atributo as tipo_atributo, tc.des_tipo_calculo as tipo_calculo,
       tc.codigo as formula_codigo, tc.base_calculo, tc.operacion, tc.aplica_minimo, tc.aplica_maximo, tc.expresion, tc.multiplica_por_plazo, tc.requiere_valor, tc.requiere_valor2, tc.requiere_porcentaje
@@ -1459,9 +1482,21 @@ async function calcularCreditoConfigurado(client: ClientLike, productoId: number
   const smlmv = necesitaSmlmv ? (await getParametroFinanciero(client, 'SMLMV', new Date(), false) ?? await getParametroFinanciero(client, 'SMMLV', new Date(), false)) : 0;
   const iva = necesitaIva ? await getParametroFinanciero(client, 'IVA', new Date(), false) : 0;
   if (smlmv === null || iva === null) throw new SecurityError('Falta configurar un parametro financiero vigente requerido por el producto (SMLMV o IVA)', 400);
-  try { return calcularProducto(monto, plazo, result.rows, smlmv, iva, tasaAprobada); }
+  return { rows: result.rows, smlmv, iva };
+}
+
+function calcularConContexto(ctx: Awaited<ReturnType<typeof contextoCalculo>>, monto: number, plazo: number, tasaAprobada?: number | null, fianza?: FianzaElegida | null) {
+  try { return calcularProducto(monto, plazo, aplicarFianza(ctx.rows, fianza), ctx.smlmv, ctx.iva, tasaAprobada); }
   catch (error) { throw new SecurityError(error instanceof Error ? error.message : 'Configuracion del producto invalida', 400); }
 }
+
+async function calcularCreditoConfigurado(client: ClientLike, productoId: number, monto: number, plazo: number, tasaAprobada?: number | null, fianza?: FianzaElegida | null) {
+  return calcularConContexto(await contextoCalculo(client, productoId), monto, plazo, tasaAprobada, fianza);
+}
+
+/** Fianza rating chosen for this credit in the study (accepted by the client); null = the product default. */
+const fianzaDeCredito = (row: CreditoRow): FianzaElegida | null =>
+  row.fianza_porcentaje != null ? { porcentaje: Number(row.fianza_porcentaje), nombre: row.fianza_nombre ?? 'Fianza' } : null;
 
 export async function simularCredito(input: SimularCreditoInput) {
   return withClient(async (client) => {
@@ -2287,6 +2322,10 @@ export async function updateCreditoEtapa(etapaId: number, input: UpdateCreditoEt
 
         if (isStudyStage(etapa.etapa) && !(await hasEstudioCredito(client, etapa.id_credito))) {
           throw new SecurityError('Antes de aprobar el estudio de credito debes guardar el calculo de capacidad de pago', 400);
+        }
+
+        if (isStudyStage(etapa.etapa) && (await hasPropuestaPendiente(client, etapa.id_credito))) {
+          throw new SecurityError('El cliente aún no responde la propuesta de nuevas condiciones: espera su respuesta o retira la propuesta', 400);
         }
 
         if (isDocumentationStage(etapa.etapa)) {
@@ -3369,7 +3408,7 @@ export async function decideCredito(creditoId: number, input: DecideCreditoInput
         await validarLimiteAprobacionUsuario(client, input.usuarioId, monto);
       }
       const calculoAprobado = input.decision === 'APROBADO'
-        ? await calcularCreditoConfigurado(client, row.id_producto_credito, monto, plazo, input.tasaAprobada)
+        ? await calcularCreditoConfigurado(client, row.id_producto_credito, monto, plazo, input.tasaAprobada, fianzaDeCredito(row))
         : null;
       if (calculoAprobado) tasa = calculoAprobado.resumen.tasaMensual;
       const cuota = calculoAprobado?.resumen.cuotaEstimada ?? input.cuotaAprobada ?? Number(row.val_cuota_estimada);
@@ -3670,5 +3709,276 @@ export async function getCreditoDocumentoArchivo(documentoId: number) {
     }
 
     throw new SecurityError('Este documento no tiene archivo cargado', 404);
+  });
+}
+
+const hoyBogota = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Bogota' }).format(new Date());
+
+async function estadoCertificados(client: ClientLike, creditoId: number) {
+  await ensureCreditoCuotasTable(client);
+  await ensureCreditoPagosTable(client);
+  const creditoResult = await client.query<CreditoRow>(`${creditoSelect} where c.id_credito = $1`, [creditoId]);
+  if (!creditoResult.rowCount) throw new SecurityError('Solicitud de credito no encontrada', 404);
+  await recalcularMoraCredito(client, creditoId);
+  const cuotas = await client.query<CreditoCuotaRow>('select * from "Creditos"."TBL_CREDITO_CUOTAS" where id_credito = $1 order by numero_cuota', [creditoId]);
+  const favor = await client.query<{ total: string }>(
+    `select coalesce(sum(saldo_favor), 0) as total from "Creditos"."TBL_CREDITO_PAGOS" where id_credito = $1 and coalesce(estado_pago, '') <> 'REVERSADO'`, [creditoId]);
+  const hoy = hoyBogota();
+  const credito = mapCredito(creditoResult.rows[0]);
+  return { credito, hoy, evaluacion: evaluarCertificados(cuotas.rows, hoy, Number(favor.rows[0]?.total ?? 0)) };
+}
+
+/** Which certificates the credit qualifies for today, with the reason when it does not. */
+export async function getCertificadosCredito(creditoId: number) {
+  return withClient(async (client) => {
+    const { credito, hoy, evaluacion } = await estadoCertificados(client, creditoId);
+    return { fechaCorte: hoy, tipos: evaluacion.tipos.map((t) => ({ ...t, nombreArchivo: nombreArchivoCertificado(t.tipo, credito.consecutivo, hoy) })) };
+  });
+}
+
+export async function generarCertificadoCredito(creditoId: number, tipo: TipoCertificado, usuarioId: number | null) {
+  return withClient(async (client) => {
+    const { credito, hoy, evaluacion } = await estadoCertificados(client, creditoId);
+    const opcion = evaluacion.tipos.find((t) => t.tipo === tipo)!;
+    if (!opcion.disponible) throw new SecurityError(`No se puede generar el ${opcion.titulo.toLowerCase()}: ${opcion.motivo}`, 409);
+    const [config, logo] = await Promise.all([getConfigPlataforma(), getLogo()]);
+    const entidad = { nombre: config.razonSocial || config.nombreComercial, nit: config.nit, correo: config.correoSoporte, telefono: config.telefono, logo };
+    const pdf = await construirCertificadoPdf(tipo, entidad, {
+      consecutivo: credito.consecutivo, producto: credito.producto, empresa: credito.empresa, nombreCliente: credito.nombreCliente,
+      identificacionCliente: credito.identificacionCliente, estadoTexto: credito.estadoTexto
+    }, evaluacion, hoy, new Date());
+    await addCreditoHistory(client, creditoId, null, 'CERTIFICADO_GENERADO', null, tipo, `${opcion.titulo} con corte al ${hoy}`, usuarioId);
+    return { pdf, nombreArchivo: nombreArchivoCertificado(tipo, credito.consecutivo, hoy) };
+  });
+}
+
+// ---- Propuesta de nuevas condiciones (estudio de crédito) ----
+// The analyst adjusts disbursement, term and fianza rating; the client accepts or rejects in the portal.
+
+let propuestasListas = false;
+async function ensurePropuestasTable(client: ClientLike) {
+  if (propuestasListas) return;
+  await client.query(`
+    create table if not exists "Creditos"."TBL_CREDITO_PROPUESTAS" (
+      id_credito_propuesta serial primary key,
+      id_credito integer not null references "Creditos"."TBL_CREDITOS"(id_credito) on delete cascade,
+      monto numeric(18,2) not null,
+      plazo integer not null,
+      cuota numeric(18,2) not null,
+      valor_credito numeric(18,2) not null,
+      tasa_mensual numeric(10,4) not null,
+      id_fianza_calificacion integer null,
+      fianza_nombre varchar(200) null,
+      fianza_porcentaje numeric(6,2) null,
+      monto_anterior numeric(18,2) not null,
+      plazo_anterior integer not null,
+      cuota_anterior numeric(18,2) null,
+      cuota_maxima numeric(18,2) null,
+      observacion text null,
+      estado varchar(20) not null default 'PENDIENTE',
+      respuesta text null,
+      id_usuario integer null,
+      fec_creacion timestamp without time zone not null default now(),
+      fec_respuesta timestamp without time zone null
+    )
+  `);
+  await client.query(`
+    alter table "Creditos"."TBL_CREDITOS"
+      add column if not exists id_fianza_calificacion integer null,
+      add column if not exists fianza_porcentaje numeric(6,2) null,
+      add column if not exists fianza_nombre varchar(200) null
+  `);
+  propuestasListas = true;
+}
+
+type PropuestaRow = {
+  id_credito_propuesta: number; id_credito: number; monto: string; plazo: number; cuota: string; valor_credito: string; tasa_mensual: string;
+  id_fianza_calificacion: number | null; fianza_nombre: string | null; fianza_porcentaje: string | null;
+  monto_anterior: string; plazo_anterior: number; cuota_anterior: string | null; cuota_maxima: string | null;
+  observacion: string | null; estado: string; respuesta: string | null; usuario?: string | null; fec_creacion: string; fec_respuesta: string | null;
+};
+
+const mapPropuesta = (r: PropuestaRow) => ({
+  id: r.id_credito_propuesta, monto: Number(r.monto), plazo: r.plazo, cuota: Number(r.cuota), valorCredito: Number(r.valor_credito), tasaMensual: Number(r.tasa_mensual),
+  fianza: r.fianza_porcentaje != null ? { id: r.id_fianza_calificacion, nombre: r.fianza_nombre, porcentaje: Number(r.fianza_porcentaje) } : null,
+  montoAnterior: Number(r.monto_anterior), plazoAnterior: r.plazo_anterior, cuotaAnterior: r.cuota_anterior == null ? null : Number(r.cuota_anterior),
+  cuotaMaxima: r.cuota_maxima == null ? null : Number(r.cuota_maxima), observacion: r.observacion, estado: r.estado, respuesta: r.respuesta,
+  usuario: r.usuario ?? null, fecha: r.fec_creacion, fechaRespuesta: r.fec_respuesta
+});
+
+export async function hasPropuestaPendiente(client: ClientLike, creditoId: number) {
+  await ensurePropuestasTable(client);
+  const r = await client.query('select 1 from "Creditos"."TBL_CREDITO_PROPUESTAS" where id_credito = $1 and estado = \'PENDIENTE\' limit 1', [creditoId]);
+  return Boolean(r.rowCount);
+}
+
+async function baseCondiciones(client: ClientLike, creditoId: number) {
+  await ensurePropuestasTable(client);
+  await ensureCreditoEstudiosTable(client);
+  const creditoResult = await client.query<CreditoRow>(`${creditoSelect} where c.id_credito = $1`, [creditoId]);
+  if (!creditoResult.rowCount) throw new SecurityError('Solicitud de credito no encontrada', 404);
+  const credito = creditoResult.rows[0];
+  const producto = await client.query<{ monto_minimo: string | null; monto_maximo: string | null; plazo_minimo: number | null; plazo_maximo: number | null }>(
+    'select monto_minimo, monto_maximo, plazo_minimo, plazo_maximo from "Creditos"."TBL_PRODUCTOS_CREDITO" where id_producto_credito = $1', [credito.id_producto_credito]);
+  const p = producto.rows[0];
+  const estudio = await client.query<{ cuota_maxima: string }>(
+    'select cuota_maxima from "Creditos"."TBL_CREDITO_ESTUDIOS" where id_credito = $1 order by fec_creacion desc, id_credito_estudio desc limit 1', [creditoId]);
+  return {
+    credito,
+    limites: {
+      montoMinimo: p?.monto_minimo ? Number(p.monto_minimo) : null, montoMaximo: p?.monto_maximo ? Number(p.monto_maximo) : null,
+      plazoMinimo: p?.plazo_minimo ?? null, plazoMaximo: p?.plazo_maximo ?? null
+    },
+    cuotaMaxima: estudio.rowCount ? Number(estudio.rows[0].cuota_maxima) : null,
+    ctx: await contextoCalculo(client, credito.id_producto_credito)
+  };
+}
+
+async function fianzasDisponibles(client: ClientLike) {
+  const r = await client.query<{ id: number; nombre: string; porcentaje: string }>(
+    `select c.id_calificacion as id, f.nombre || ' · ' || c.letra as nombre, c.porcentaje
+     from "Creditos"."TBL_FIANZA_CALIFICACIONES" c
+     inner join "Creditos"."TBL_TIPOS_FIANZA" f on f.id_fianza = c.id_fianza
+     where coalesce(f.activo, true) order by f.nombre, c.porcentaje desc`).catch(() => ({ rows: [] as Array<{ id: number; nombre: string; porcentaje: string }> }));
+  return r.rows.map((x) => ({ id: x.id, nombre: x.nombre, porcentaje: Number(x.porcentaje) }));
+}
+
+type EntradaCondiciones = { monto: number; plazo: number; idFianzaCalificacion?: number | null };
+
+/** undefined = keep the credit's current fianza; null = product default; id = that catalog rating. */
+async function resolverFianza(client: ClientLike, credito: CreditoRow, id: number | null | undefined) {
+  if (id === undefined) return { id: credito.id_fianza_calificacion ?? null, fianza: fianzaDeCredito(credito) };
+  if (id === null) return { id: null, fianza: null };
+  const f = (await fianzasDisponibles(client)).find((x) => x.id === id);
+  if (!f) throw new SecurityError('La calificación de fianza no existe o está inactiva', 400);
+  return { id, fianza: { porcentaje: f.porcentaje, nombre: f.nombre } };
+}
+
+async function evaluarCondiciones(client: ClientLike, creditoId: number, input: EntradaCondiciones) {
+  const base = await baseCondiciones(client, creditoId);
+  const { limites, cuotaMaxima, ctx } = base;
+  if (limites.plazoMinimo && input.plazo < limites.plazoMinimo) throw new SecurityError(`El plazo mínimo del producto es ${limites.plazoMinimo} meses`, 400);
+  if (limites.plazoMaximo && input.plazo > limites.plazoMaximo) throw new SecurityError(`El plazo máximo del producto es ${limites.plazoMaximo} meses`, 400);
+  if (limites.montoMinimo && input.monto < limites.montoMinimo) throw new SecurityError(`El valor mínimo del producto es ${limites.montoMinimo.toLocaleString('es-CO')}`, 400);
+  if (limites.montoMaximo && input.monto > limites.montoMaximo) throw new SecurityError(`El valor máximo del producto es ${limites.montoMaximo.toLocaleString('es-CO')}`, 400);
+  const fianza = await resolverFianza(client, base.credito, input.idFianzaCalificacion);
+  const calculo = calcularConContexto(ctx, input.monto, input.plazo, null, fianza.fianza);
+  const valorMaximo = cuotaMaxima == null ? null : montoMaximoPrestamo(
+    (monto) => calcularConContexto(ctx, monto, input.plazo, null, fianza.fianza).resumen.cuotaEstimada,
+    cuotaMaxima, input.plazo, { minimo: limites.montoMinimo, maximo: limites.montoMaximo });
+  const r = calculo.resumen;
+  return {
+    base, fianza,
+    simulacion: {
+      monto: r.montoSolicitado, plazo: r.plazo, cuota: r.cuotaEstimada, valorCredito: r.valorCredito, tasaMensual: r.tasaMensual,
+      cargosFinanciados: r.cargosFinanciados, totalPagar: r.totalPagar,
+      conceptos: calculo.atributos.filter((a) => a.valorCalculado > 0).map((a) => ({
+        nombre: a.nombre, valor: a.valorCalculado, porcentaje: a.porcentaje,
+        clase: a.sumaAlCredito ? 'Se suma al crédito' : a.sumaALaCuota ? 'Se cobra en la cuota' : a.esDescuento ? 'Se descuenta del desembolso' : 'Interés (primera cuota)'
+      })),
+      fianza: fianza.fianza ? { id: fianza.id, ...fianza.fianza } : null,
+      cuotaMaxima, viable: cuotaMaxima == null ? null : r.cuotaEstimada <= cuotaMaxima, valorMaximo
+    }
+  };
+}
+
+export async function simularPropuestaCredito(creditoId: number, input: EntradaCondiciones) {
+  return withClient(async (client) => (await evaluarCondiciones(client, creditoId, input)).simulacion);
+}
+
+/** Current conditions, limits, maximum installment, fianza ratings and proposals, for the study screen. */
+export async function getCondicionesCredito(creditoId: number) {
+  return withClient(async (client) => {
+    const { credito, limites, cuotaMaxima } = await baseCondiciones(client, creditoId);
+    const propuestas = await client.query<PropuestaRow>(
+      `select p.*, coalesce(u.v_nom_completo, u.v_nom_usuario) as usuario from "Creditos"."TBL_CREDITO_PROPUESTAS" p
+       left join "Creditos"."TBL_USUARIOS" u on u.id_usuario = p.id_usuario
+       where p.id_credito = $1 order by p.fec_creacion desc, p.id_credito_propuesta desc`, [creditoId]);
+    const editable = await assertEtapaAbierta(creditoId, esEtapaEstudio, 'cambiar condiciones').then(() => true, () => false);
+    return {
+      actual: {
+        monto: Number(credito.val_monto_solicitado), plazo: credito.num_plazo,
+        cuota: credito.val_cuota_estimada ? Number(credito.val_cuota_estimada) : null,
+        valorCredito: credito.v_valor_credito ? Number(credito.v_valor_credito) : null,
+        fianza: credito.fianza_porcentaje != null ? { id: credito.id_fianza_calificacion ?? null, nombre: credito.fianza_nombre ?? 'Fianza', porcentaje: Number(credito.fianza_porcentaje) } : null
+      },
+      limites, cuotaMaxima, editable, fianzas: await fianzasDisponibles(client), propuestas: propuestas.rows.map(mapPropuesta)
+    };
+  });
+}
+
+export async function crearPropuestaCredito(creditoId: number, input: EntradaCondiciones & { observacion?: string | null }, usuarioId: number | null) {
+  await assertEtapaAbierta(creditoId, esEtapaEstudio, 'proponer nuevas condiciones');
+  const creada = await withClient(async (client) => {
+    const { base, fianza, simulacion: s } = await evaluarCondiciones(client, creditoId, input);
+    if (s.cuotaMaxima == null) throw new SecurityError('Primero guarda el estudio de capacidad de pago: la propuesta se compara con su cuota máxima', 400);
+    if (!s.viable) throw new SecurityError(`La cuota (${s.cuota.toLocaleString('es-CO')}) supera la cuota máxima del estudio (${s.cuotaMaxima.toLocaleString('es-CO')}). Usa un valor menor o un plazo mayor.`, 400);
+    const c = base.credito;
+    const anterior = { monto: Number(c.val_monto_solicitado), plazo: c.num_plazo, cuota: c.val_cuota_estimada ? Number(c.val_cuota_estimada) : null };
+    await client.query('begin');
+    try {
+      await client.query(`update "Creditos"."TBL_CREDITO_PROPUESTAS" set estado = 'ANULADA', respuesta = 'Reemplazada por una nueva propuesta', fec_respuesta = now() where id_credito = $1 and estado = 'PENDIENTE'`, [creditoId]);
+      await client.query(
+        `insert into "Creditos"."TBL_CREDITO_PROPUESTAS" (id_credito, monto, plazo, cuota, valor_credito, tasa_mensual, id_fianza_calificacion, fianza_nombre, fianza_porcentaje,
+          monto_anterior, plazo_anterior, cuota_anterior, cuota_maxima, observacion, id_usuario)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+        [creditoId, s.monto, s.plazo, s.cuota, s.valorCredito, s.tasaMensual, fianza.id, fianza.fianza?.nombre ?? null, fianza.fianza?.porcentaje ?? null,
+          anterior.monto, anterior.plazo, anterior.cuota, s.cuotaMaxima, input.observacion?.trim() || null, usuarioId]);
+      await addCreditoHistory(client, creditoId, null, 'PROPUESTA_CONDICIONES', null, 'PENDIENTE',
+        `Propuesta al cliente: ${s.monto.toLocaleString('es-CO')} a ${s.plazo} meses, cuota ${s.cuota.toLocaleString('es-CO')}${fianza.fianza ? `, fianza ${fianza.fianza.nombre} ${fianza.fianza.porcentaje}%` : ''}`, usuarioId);
+      await client.query('commit');
+    } catch (error) { await client.query('rollback'); throw error; }
+    return { anterior, s };
+  });
+  const notificacion = await notificarPropuestaCliente({ creditoId, anterior: creada.anterior, nueva: creada.s, observacion: input.observacion?.trim() || null, usuarioId });
+  return { ...(await getCondicionesCredito(creditoId)), notificacion };
+}
+
+export async function anularPropuestaCredito(creditoId: number, propuestaId: number, usuarioId: number | null) {
+  await withClient(async (client) => {
+    await ensurePropuestasTable(client);
+    const r = await client.query(`update "Creditos"."TBL_CREDITO_PROPUESTAS" set estado = 'ANULADA', respuesta = 'Retirada por el analista', fec_respuesta = now()
+      where id_credito_propuesta = $1 and id_credito = $2 and estado = 'PENDIENTE'`, [propuestaId, creditoId]);
+    if (!r.rowCount) throw new SecurityError('La propuesta ya no está pendiente', 409);
+    await addCreditoHistory(client, creditoId, null, 'PROPUESTA_ANULADA', 'PENDIENTE', 'ANULADA', 'El analista retiró la propuesta de nuevas condiciones', usuarioId);
+  });
+  return getCondicionesCredito(creditoId);
+}
+
+/** Pending proposals for the portal, keyed by credit id. Callers must already have checked ownership. */
+export async function propuestasPendientes(creditoIds: number[]) {
+  if (!creditoIds.length) return new Map<number, ReturnType<typeof mapPropuesta>>();
+  return withClient(async (client) => {
+    await ensurePropuestasTable(client);
+    const r = await client.query<PropuestaRow>(`select * from "Creditos"."TBL_CREDITO_PROPUESTAS" where estado = 'PENDIENTE' and id_credito = any($1::int[])`, [creditoIds]);
+    return new Map(r.rows.map((row) => [row.id_credito, mapPropuesta(row)]));
+  });
+}
+
+/** Client's answer from the portal. Accepting moves the proposal's amount, term, installment and fianza onto the credit. */
+export async function responderPropuestaCredito(creditoId: number, propuestaId: number, acepta: boolean, comentario: string | null) {
+  if (acepta) await assertEtapaAbierta(creditoId, esEtapaEstudio, 'aceptar la propuesta');
+  return withClient(async (client) => {
+    await ensurePropuestasTable(client);
+    await client.query('begin');
+    try {
+      const r = await client.query<PropuestaRow>(
+        'select * from "Creditos"."TBL_CREDITO_PROPUESTAS" where id_credito_propuesta = $1 and id_credito = $2 for update', [propuestaId, creditoId]);
+      const p = r.rows[0];
+      if (!p) throw new SecurityError('Propuesta no encontrada', 404);
+      if (p.estado !== 'PENDIENTE') throw new SecurityError('Esta propuesta ya no está vigente', 409);
+      if (acepta) {
+        await client.query(
+          `update "Creditos"."TBL_CREDITOS" set val_monto_solicitado = $2, num_plazo = $3, val_cuota_estimada = $4, v_valor_credito = $5, val_tasa = $6,
+             id_fianza_calificacion = $7, fianza_nombre = $8, fianza_porcentaje = $9 where id_credito = $1`,
+          [creditoId, p.monto, p.plazo, p.cuota, p.valor_credito, p.tasa_mensual, p.id_fianza_calificacion, p.fianza_nombre, p.fianza_porcentaje]);
+      }
+      const estado = acepta ? 'ACEPTADA' : 'RECHAZADA';
+      await client.query('update "Creditos"."TBL_CREDITO_PROPUESTAS" set estado = $2, respuesta = $3, fec_respuesta = now() where id_credito_propuesta = $1', [propuestaId, estado, comentario?.trim() || null]);
+      await addCreditoHistory(client, creditoId, null, acepta ? 'PROPUESTA_ACEPTADA' : 'PROPUESTA_RECHAZADA', 'PENDIENTE', estado,
+        `El cliente ${acepta ? 'aceptó' : 'rechazó'} la propuesta: ${Number(p.monto).toLocaleString('es-CO')} a ${p.plazo} meses${comentario?.trim() ? `. Comentario: ${comentario.trim()}` : ''}`, null);
+      await client.query('commit');
+      return { estado };
+    } catch (error) { await client.query('rollback'); throw error; }
   });
 }

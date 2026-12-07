@@ -1,6 +1,7 @@
 import { validarValorAtributo } from '../creditos/calculo-producto.js';
 import { z } from 'zod';
-import { createProductoAtributo, createTipoCalculoCredito, createParametroFinanciero, createProductoCredito, createProductoCreditoVersion, createProductoDocumento, saveProductoConvenio, createProductoEtapa, deleteProductoAtributo, deleteProductoCredito, deleteProductoConvenio, deleteProductoDocumento, deleteProductoEtapa, listParametrosFinancieros, listProductoAtributos, listProductoConvenios, listProductoDocumentos, listProductoEtapas, listProductosCredito, listProductosCreditoCatalogs, updateProductoAtributo, updateProductoCredito, updateProductoCreditoEstado, updateProductoDocumento, updateProductoEtapa, listTblAtributos, createTblAtributo, updateTblAtributo, updateTblAtributoEstado, deleteTblAtributo } from './productos-creditos.service.js';
+import { eliminarVigencia, guardarVigencia, panelParametros, unificarParametro, vistaPreviaVigencia } from './parametros-financieros.js';
+import { createProductoAtributo, createTipoCalculoCredito, updateTipoCalculoCredito, createProductoCredito, createProductoCreditoVersion, createProductoDocumento, saveProductoConvenio, createProductoEtapa, deleteProductoAtributo, deleteProductoCredito, deleteProductoConvenio, deleteProductoDocumento, deleteProductoEtapa, listParametrosFinancieros, listProductoAtributos, listProductoConvenios, listProductoDocumentos, listProductoEtapas, listProductosCredito, listProductosCreditoCatalogs, updateProductoAtributo, updateProductoCredito, updateProductoCreditoEstado, updateProductoDocumento, updateProductoEtapa, listTblAtributos, createTblAtributo, updateTblAtributo, updateTblAtributoEstado, deleteTblAtributo } from './productos-creditos.service.js';
 const productoSchema = z.object({
     nombre: z.string().min(1),
     descripcion: z.string().trim().nullable().optional(),
@@ -30,7 +31,7 @@ const productoSchema = z.object({
     diaPagoOportuno: z.coerce.number().int().min(1).max(31).nullable().optional(),
     ajustarFinSemana: z.boolean().nullable().optional(),
     moraDespuesVencimiento: z.coerce.number().int().min(0).nullable().optional(),
-    tasaMoraMensual: z.coerce.number().min(0).nullable().optional(),
+    tasaMoraMensual: z.coerce.number().min(0, 'La tasa de mora no puede ser negativa').max(100, 'La tasa de mora no puede pasar de 100 %').nullable().optional(),
     primeraCuotaMesSiguiente: z.boolean().nullable().optional(),
     observacionCalendario: z.string().trim().nullable().optional(),
     porcentajeEndeudamientoMaximo: z.coerce.number().min(0).max(100).nullable().optional(),
@@ -45,7 +46,8 @@ const parametroSchema = z.object({
     valor: z.coerce.number(),
     unidad: z.enum(['VALOR', 'PORCENTAJE']),
     vigenciaDesde: z.string().min(1),
-    vigenciaHasta: z.string().nullable().optional()
+    vigenciaHasta: z.string().nullable().optional(),
+    activo: z.boolean().optional()
 });
 const estadoProductoSchema = z.object({
     activo: z.boolean()
@@ -164,13 +166,36 @@ export async function productosCreditosRoutes(app) {
         return deleteTblAtributo(params.id);
     });
     app.get('/parametros', { preHandler: [app.authenticate] }, async () => listParametrosFinancieros());
+    app.get('/parametros/panel', { preHandler: [app.authenticate, requirePermission('productos-creditos:read')] }, async (request) => {
+        const q = z.object({ filtro: z.enum(['todos', 'por_vencer', 'conflictos']).default('todos'), search: z.string().max(80).optional() }).parse(request.query);
+        return panelParametros(q.filtro, q.search);
+    });
+    app.post('/parametros/vista-previa', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
+        const body = parametroSchema.extend({ id: z.coerce.number().int().positive().optional() }).parse(request.body);
+        return vistaPreviaVigencia(body, body.id);
+    });
     app.post('/parametros', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
-        const body = parametroSchema.parse(request.body);
-        return createParametroFinanciero(body);
+        return guardarVigencia(parametroSchema.parse(request.body));
+    });
+    app.put('/parametros/:id', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
+        const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        return guardarVigencia(parametroSchema.parse(request.body), id);
+    });
+    app.delete('/parametros/:id', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
+        const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        return eliminarVigencia(id);
+    });
+    app.post('/parametros/:codigo/unificar', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
+        const { codigo } = z.object({ codigo: z.string().min(2).max(40) }).parse(request.params);
+        return unificarParametro(codigo);
     });
     app.post('/formulas', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
         const body = formulaSchema.parse(request.body);
         return createTipoCalculoCredito(body);
+    });
+    app.put('/formulas/:id', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
+        const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        return updateTipoCalculoCredito(id, formulaSchema.parse(request.body));
     });
     app.get('/', { preHandler: [app.authenticate, requirePermission('productos-creditos:read')] }, async () => listProductosCredito());
     app.post('/', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {

@@ -6,6 +6,7 @@ import {
   completePortalLaborProfile,
   crearSolicitudPortalCredito,
   listSoportesPortal,
+  responderPropuestaPortal,
   subirSoportePortal,
   getPortalClientById,
   listPortalCatalogs,
@@ -171,6 +172,13 @@ export async function portalRoutes(app: FastifyInstance) {
   app.get('/creditos', { preHandler: [authenticatePortal] }, async (request) => {
     const user = request.user as unknown as PortalJwtPayload;
     return listPortalCreditos(user.clienteId);
+  });
+
+  app.post('/creditos/:id/propuestas/:propuestaId/respuesta', { preHandler: [authenticatePortal] }, async (request) => {
+    const user = request.user as unknown as PortalJwtPayload;
+    const params = z.object({ id: z.coerce.number().int().positive(), propuestaId: z.coerce.number().int().positive() }).parse(request.params);
+    const body = z.object({ acepta: z.boolean(), comentario: z.string().max(1000).nullable().optional() }).parse(request.body);
+    return responderPropuestaPortal(user.clienteId, params.id, params.propuestaId, body.acepta, body.comentario ?? null);
   });
 
   app.get('/creditos/:id/soportes', { preHandler: [authenticatePortal] }, async (request) => {

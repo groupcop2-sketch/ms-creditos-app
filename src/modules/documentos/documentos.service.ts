@@ -440,7 +440,7 @@ function parseHtmlBlocks(html: string) {
   return blocks.length ? blocks : [{ type: 'p' as const, text: htmlToPdfText(html), align: 'left' as const }];
 }
 
-function wrapByWidth(text: string, font: Awaited<ReturnType<PDFDocument['embedFont']>>, size: number, maxWidth: number) {
+export function wrapByWidth(text: string, font: Awaited<ReturnType<PDFDocument['embedFont']>>, size: number, maxWidth: number) {
   const words = text.split(/\s+/).filter(Boolean);
   const lines: string[] = [];
   let line = '';

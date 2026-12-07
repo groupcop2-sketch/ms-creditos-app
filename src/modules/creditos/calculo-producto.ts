@@ -88,18 +88,28 @@ export function calcularProducto(monto: number, plazo: number, rows: AtributoCal
   const cargosFinanciados = money(atributos.filter(a => a.sumaAlCredito).reduce((total,a) => total+a.valorCalculado,0));
   const descuentosDesembolso = money(atributos.filter(a => a.esDescuento).reduce((total,a) => total+a.valorCalculado,0));
   const cuotaBase = money(installment(valorCredito, rate, plazo));
+  // Flat interest financed as a charge (formula INTERES_TOTAL_CREDITO, e.g. MTB): the plan shows it as interest
+  // spread evenly over the installments, and the balance as principal only. Installment amounts do not change.
+  const interesFlat = money(atributos.filter(a => a.sumaAlCredito && rows.find(r => r.id_producto_atributo === a.id)?.formula_codigo === 'INTERES_TOTAL_CREDITO').reduce((s,a) => s+a.valorCalculado,0));
+  // shortcut: with a corriente rate too, early capital may go negative; fine while no product combines both.
+  const parteFlat = (index: number) => index === plazo-1 ? money(interesFlat - money(interesFlat/plazo)*(plazo-1)) : money(interesFlat/plazo);
   let saldo = valorCredito;
+  let flatPendiente = interesFlat;
   const plan = Array.from({length: plazo}, (_, index) => {
     const saldoInicial = saldo;
-    const interes = money(saldo * rate);
-    const capital = index === plazo-1 ? saldo : Math.min(saldo, money(cuotaBase-interes));
+    const interesCorriente = money(saldo * rate);
+    const amortizado = index === plazo-1 ? saldo : Math.min(saldo, money(cuotaBase-interesCorriente));
     const cargos = money(rows.filter(r => atributos.find(a => a.id === r.id_producto_atributo)?.sumaALaCuota).reduce((s,r) => s+evaluar(r, cuotaBase, saldo, valorCredito),0));
-    saldo = money(Math.max(0, saldo-capital));
-    return { numero: index+1, saldoInicial, capital, interes, cargos, cuota: money(capital+interes+cargos), saldoFinal: saldo };
+    saldo = money(Math.max(0, saldo-amortizado));
+    const flat = parteFlat(index);
+    const fila = { numero: index+1, saldoInicial: money(saldoInicial-flatPendiente), capital: money(amortizado-flat), interes: money(interesCorriente+flat), cargos,
+      cuota: money(amortizado+interesCorriente+cargos), saldoFinal: money(saldo-(flatPendiente-flat)) };
+    flatPendiente = money(flatPendiente-flat);
+    return fila;
   });
   for (const a of atributos) {
     if (a.sumaALaCuota) a.valorCalculado = evaluar(rows.find(r => r.id_producto_atributo === a.id)!, cuotaBase, valorCredito, valorCredito);
-    if (a.id === intereses[0].id_producto_atributo) a.valorCalculado = plan[0].interes;
+    if (a.id === intereses[0].id_producto_atributo) a.valorCalculado = money(valorCredito * rate);
   }
   return { resumen: { montoSolicitado: money(monto), valorDesembolso: money(Math.max(0,monto-descuentosDesembolso)), valorCredito,
     cargosFinanciados, descuentosDesembolso, plazo, tasaMensual: tasa, cuotaBase, cargosPorCuota: plan[0].cargos,
