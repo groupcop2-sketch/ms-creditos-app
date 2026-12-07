@@ -6,6 +6,7 @@ import { pool } from '../../lib/db.js';
 import { createCredito, propuestasPendientes, responderPropuestaCredito, simularCredito } from '../creditos/creditos.service.js';
 import { SecurityError } from '../security/security.service.js';
 import { iniciarVerificacionJumio } from '../jumio/jumio.service.js';
+import { notificarSolicitudPagaduria } from '../creditos/notificaciones-cliente.js';
 import {
   decodeArchivo,
   guardarModalidadCredito,
@@ -672,6 +673,7 @@ export async function crearSolicitudPortalCredito(
   });
 
   await guardarModalidadCredito(nuevoCredito.id, input.modalidad, input.montoSolicitado, input.comprasCartera);
+  await notificarSolicitudPagaduria(nuevoCredito.id);
 
   // Automatically initialize Jumio verification session for the new credit
   let jumioData = null;

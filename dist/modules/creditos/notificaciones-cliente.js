@@ -123,3 +123,94 @@ export async function notificarPropuestaCliente(aviso) {
         return { enviado: false, detalle: err instanceof Error ? err.message : 'error' };
     }
 }
+async function enviarYRegistrar(creditoId, correo, sinCorreo, mail, acciones, observacion, usuarioId) {
+    let enviado = false;
+    let detalle;
+    if (!correo)
+        detalle = sinCorreo;
+    else if (!isMailConfigured())
+        detalle = 'el servidor de correo (SMTP) no está configurado';
+    else {
+        try {
+            enviado = (await sendMail({ to: correo, ...mail })).sent;
+            detalle = enviado ? `enviado a ${correo}` : 'no se pudo enviar';
+        }
+        catch (err) {
+            detalle = `error al enviar: ${err instanceof Error ? err.message : 'desconocido'}`;
+        }
+    }
+    await pool.query(`insert into "Creditos"."TBL_CREDITO_HISTORIAL" (id_credito, accion, observacion, id_usuario) values ($1, $2, $3, $4)`, [creditoId, enviado ? acciones[0] : acciones[1], `${observacion} (correo ${detalle})`, usuarioId ?? null]).catch(() => undefined);
+    return { enviado, detalle };
+}
+/** Tells the client a stage of their credit was approved, and what comes next. Never throws; logs the attempt. */
+export async function notificarEtapaAprobadaCliente(aviso) {
+    try {
+        const c = await pool.query(`select c.consecutivo, c.v_nombre_cliente, c.v_correo_cliente,
+         (select et.des_etapa from "Creditos"."TBL_CREDITO_ETAPAS" ce inner join "Creditos"."TBL_ETAPAS_CREDITO" et on et.id_etapa_credito = ce.id_etapa_credito
+          where ce.id_credito = c.id_credito and ce.estado_etapa = 'EN_PROCESO' order by ce.orden limit 1) as siguiente
+       from "Creditos"."TBL_CREDITOS" c where c.id_credito = $1`, [aviso.creditoId]);
+        const credito = c.rows[0];
+        if (!credito)
+            return { enviado: false, detalle: 'Crédito no encontrado' };
+        const nombre = credito.v_nombre_cliente.split(' ')[0] || credito.v_nombre_cliente;
+        const portal = (await getUrlPortal())?.replace(/\/$/, '');
+        const siguiente = credito.siguiente ? `Ahora sigue: ${credito.siguiente}.` : 'Completaste todas las etapas: tu crédito fue aprobado.';
+        const subject = `Crédito ${credito.consecutivo}: ${aviso.etapa} aprobada`;
+        const text = [
+            `Hola ${nombre},`, '',
+            `Tu solicitud de crédito ${credito.consecutivo} avanzó: la etapa ${aviso.etapa} fue aprobada.`, siguiente, '',
+            portal ? `Puedes ver el estado en el portal: ${portal}` : 'Puedes ver el estado en el portal de clientes.', '',
+            'Si tienes dudas, responde a este correo.'
+        ].join('\n');
+        const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#0f1a2a;max-width:560px">
+      <p>Hola ${esc(nombre)},</p>
+      <p>Tu solicitud de crédito <strong>${esc(credito.consecutivo)}</strong> avanzó: la etapa <strong>${esc(aviso.etapa)}</strong> fue aprobada.</p>
+      <p style="margin:16px 0;padding:12px 16px;border-left:4px solid #067647;background:#ecfdf3">${esc(siguiente)}</p>
+      <p>${portal ? `Puedes ver el estado en el <a href="${esc(portal)}">portal de clientes</a>.` : 'Puedes ver el estado en el portal de clientes.'}</p>
+      <p style="color:#5a6577">Si tienes dudas, responde a este correo.</p>
+    </div>`;
+        return await enviarYRegistrar(aviso.creditoId, credito.v_correo_cliente?.trim(), 'el cliente no tiene correo registrado', { subject, text, html }, ['CORREO_CLIENTE_ENVIADO', 'CORREO_CLIENTE_NO_ENVIADO'], `Etapa ${aviso.etapa} aprobada`, aviso.usuarioId);
+    }
+    catch (err) {
+        return { enviado: false, detalle: err instanceof Error ? err.message : 'error' };
+    }
+}
+/** Tells the employer (pagaduría) that one of its employees requested a payroll credit. Never throws; logs the attempt. */
+export async function notificarSolicitudPagaduria(creditoId) {
+    try {
+        const c = await pool.query(`select c.consecutivo, c.v_nombre_cliente as nombre, c.v_identificacion_cliente as identificacion, c.val_monto_solicitado as monto,
+         c.num_plazo as plazo, c.val_cuota_estimada as cuota, p.nombre as producto, e.v_razon_social as empresa,
+         coalesce(nullif(trim(e.v_contacto_correo), ''), nullif(trim(e.v_correo), '')) as correo
+       from "Creditos"."TBL_CREDITOS" c
+       left join "Creditos"."TBL_EMPLEADOS_EMPRESA" emp on emp.id_empleado_empresa = c.id_empleado_empresa
+       left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = coalesce(c.id_empresa, emp.id_empresa)
+       left join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
+       where c.id_credito = $1`, [creditoId]);
+        const r = c.rows[0];
+        if (!r)
+            return { enviado: false, detalle: 'Crédito no encontrado' };
+        const filas = [
+            ['Solicitud', r.consecutivo], ['Empleado', r.nombre], ['Identificación', r.identificacion], ['Línea de crédito', r.producto ?? '—'],
+            ['Monto solicitado', pesos(Number(r.monto))], ['Plazo', `${r.plazo} meses`], ['Cuota aproximada', pesos(r.cuota == null ? null : Number(r.cuota))]
+        ];
+        const subject = `Nueva solicitud de crédito por libranza ${r.consecutivo} - ${r.nombre}`;
+        const text = [
+            `Señores ${r.empresa ?? 'pagaduría'},`, '',
+            'Les informamos que un empleado de su empresa radicó una solicitud de crédito por libranza:', '',
+            ...filas.map(([k, v]) => `${k}: ${v}`), '',
+            'La solicitud está en estudio. Les contactaremos para la visación cuando corresponda.'
+        ].join('\n');
+        const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#0f1a2a;max-width:560px">
+      <p>Señores <strong>${esc(r.empresa ?? 'pagaduría')}</strong>,</p>
+      <p>Les informamos que un empleado de su empresa radicó una solicitud de crédito por libranza:</p>
+      <table style="border-collapse:collapse;width:100%;margin:12px 0">
+        ${filas.map(([k, v]) => `<tr><td style="padding:8px;border-bottom:1px solid #e4e7ec;color:#5a6577">${k}</td><td style="padding:8px;border-bottom:1px solid #e4e7ec"><strong>${esc(v)}</strong></td></tr>`).join('')}
+      </table>
+      <p>La solicitud está en estudio. Les contactaremos para la visación cuando corresponda.</p>
+    </div>`;
+        return await enviarYRegistrar(creditoId, r.correo, 'la pagaduría no tiene correo registrado', { subject, text, html }, ['CORREO_PAGADURIA_ENVIADO', 'CORREO_PAGADURIA_NO_ENVIADO'], `Aviso de nueva solicitud a la pagaduría ${r.empresa ?? ''}`.trim());
+    }
+    catch (err) {
+        return { enviado: false, detalle: err instanceof Error ? err.message : 'error' };
+    }
+}
