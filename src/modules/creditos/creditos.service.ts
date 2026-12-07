@@ -2,7 +2,7 @@ import { calcularProducto, type AtributoCalculo } from './calculo-producto.js';
 import { ensureCreditoEstudiosTable, hasEstudioCredito } from './estudio-credito.js';
 import { assertEtapaAbierta, countSoportesClientePendientes, esEtapaEstudio } from './soportes-cliente.js';
 import { ensureEgresosSchema, formatNumeroEgreso } from './egresos.js';
-import { notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
+import { notificarEtapaAprobadaCliente, notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
 import { assertAprobacionEmpresa } from './visacion.js';
 import { assertPermisoEtapa } from './permisos-etapa.js';
 import crypto from 'node:crypto';
@@ -2465,6 +2465,9 @@ export async function updateCreditoEtapa(etapaId: number, input: UpdateCreditoEt
           motivo: input.observacion!.trim(),
           usuarioId: input.usuarioId
         });
+      }
+      if (nextState === 'APROBADA') {
+        await notificarEtapaAprobadaCliente({ creditoId: etapa.id_credito, etapa: isApprovalStage(etapa.etapa) ? 'Visación' : etapa.etapa, usuarioId: input.usuarioId });
       }
       return getCreditoExpediente(etapa.id_credito);
     } catch (error) {
