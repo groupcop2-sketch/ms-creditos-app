@@ -1,3 +1,4 @@
+import { ensureLineasNegocio } from '../lineas-negocio/lineas-negocio.js';
 import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
 import { sembrarPermisos } from '../creditos/permisos-etapa.js';
@@ -16,6 +17,7 @@ let listo = null;
  */
 export function ensureUtilitarios() {
     listo ??= (async () => {
+        await ensureLineasNegocio();
         const cols = await pool.query(`select table_name, column_name, character_maximum_length from information_schema.columns
        where table_schema = 'Creditos' and table_name = any($1::text[])`, [CATALOGOS.map((c) => c.tabla)]);
         for (const c of CATALOGOS) {

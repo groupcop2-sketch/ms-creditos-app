@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { lineasDeRequest } from '../lineas-negocio/lineas-negocio.js';
 import { createInversion, createSocio, listInversiones, listSocios, listSociosCatalogs, updateSocio, updateSocioEstado } from './socios.service.js';
 const direccionSchema = z.object({
     idTipoVia: z.coerce.number().int().positive(),
@@ -30,7 +31,8 @@ const socioSchema = z.object({
     idBanco: z.coerce.number().int().positive().nullable().optional(),
     idTipoCuenta: z.coerce.number().int().positive().nullable().optional(),
     numeroCuenta: z.string().trim().nullable().optional(),
-    idEstado: z.coerce.number().int().positive().nullable().optional()
+    idEstado: z.coerce.number().int().positive().nullable().optional(),
+    idLineaNegocio: z.coerce.number().int().positive().nullable().optional()
 });
 const inversionSchema = z.object({
     monto: z.coerce.number().positive(),
@@ -50,29 +52,35 @@ function requirePermission(permission) {
         }
     };
 }
+// Socios e inversiones se administran solo con acceso a todas las líneas.
+async function soloTodas(request, reply) {
+    if (await lineasDeRequest(request)) {
+        return reply.code(403).send({ message: 'Solo los usuarios con acceso a todas las líneas de negocio pueden modificar socios e inversiones' });
+    }
+}
 export async function sociosRoutes(app) {
     app.get('/catalogos', { preHandler: [app.authenticate] }, async () => listSociosCatalogs());
-    app.get('/', { preHandler: [app.authenticate, requirePermission('socios:read')] }, async () => listSocios());
-    app.post('/', { preHandler: [app.authenticate, requirePermission('socios:create')] }, async (request) => {
+    app.get('/', { preHandler: [app.authenticate, requirePermission('socios:read')] }, async (request) => listSocios(await lineasDeRequest(request)));
+    app.post('/', { preHandler: [app.authenticate, requirePermission('socios:create'), soloTodas] }, async (request) => {
         const body = socioSchema.parse(request.body);
         return createSocio(body);
     });
-    app.put('/:id', { preHandler: [app.authenticate, requirePermission('socios:create')] }, async (request) => {
+    app.put('/:id', { preHandler: [app.authenticate, requirePermission('socios:create'), soloTodas] }, async (request) => {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         const body = socioSchema.parse(request.body);
         return updateSocio(params.id, body);
     });
-    app.patch('/:id/estado', { preHandler: [app.authenticate, requirePermission('socios:create')] }, async (request) => {
+    app.patch('/:id/estado', { preHandler: [app.authenticate, requirePermission('socios:create'), soloTodas] }, async (request) => {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         const body = estadoSchema.parse(request.body);
         return updateSocioEstado(params.id, body.activo);
     });
-    app.get('/inversiones', { preHandler: [app.authenticate, requirePermission('socios:investments:read')] }, async () => listInversiones());
+    app.get('/inversiones', { preHandler: [app.authenticate, requirePermission('socios:investments:read')] }, async (request) => listInversiones(undefined, await lineasDeRequest(request)));
     app.get('/:id/inversiones', { preHandler: [app.authenticate, requirePermission('socios:investments:read')] }, async (request) => {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
-        return listInversiones(params.id);
+        return listInversiones(params.id, await lineasDeRequest(request));
     });
-    app.post('/:id/inversiones', { preHandler: [app.authenticate, requirePermission('socios:investments:create')] }, async (request) => {
+    app.post('/:id/inversiones', { preHandler: [app.authenticate, requirePermission('socios:investments:create'), soloTodas] }, async (request) => {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         const body = inversionSchema.parse(request.body);
         return createInversion(params.id, body);

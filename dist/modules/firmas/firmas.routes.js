@@ -1,3 +1,4 @@
+import { protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { assertAprobacionEmpresa } from '../creditos/visacion.js';
@@ -19,6 +20,7 @@ function requirePermission(permission) {
     };
 }
 export async function firmasRoutes(app) {
+    protegerPorLinea(app, { creditos: 'credito', '': 'firma' });
     app.post('/webhooks/zapsign', async (request, reply) => {
         const query = z.object({ secret: z.string().optional() }).parse(request.query);
         const headerSecret = request.headers['x-zapsign-secret'];

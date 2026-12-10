@@ -1,3 +1,4 @@
+import { soloTodasLasLineas } from '../lineas-negocio/lineas-negocio.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { JwtUserPayload } from '../../types/auth.js';
@@ -33,6 +34,8 @@ const plantilla = z.object({
 const BIG = { bodyLimit: 6 * 1024 * 1024 };
 
 export async function recaudoRoutes(app: FastifyInstance) {
+  // shortcut: payroll collection mixes every line (one account per pagaduría); only all-lines users operate it. Split per line if MTB must collect on its own.
+  soloTodasLasLineas(app, 'El módulo de recaudo es solo para usuarios con acceso a todas las líneas de negocio');
   ensureRecaudo().catch((err) => app.log.error(err, 'No se pudo preparar el modulo de recaudo'));
   const read = { preHandler: [app.authenticate, requirePermission('recaudo:read')] };
   const cobro = { preHandler: [app.authenticate, requirePermission('recaudo:cobro')] };

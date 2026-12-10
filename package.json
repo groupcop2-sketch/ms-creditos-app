@@ -9,6 +9,7 @@
     "start": "node dist/index.js",
     "lint": "eslint .",
     "test:calculo": "node --import tsx --test scripts/test-calculo-producto.mjs",
+    "test:lineas": "tsx --env-file=.env scripts/test-lineas-negocio.mts",
     "test:estudio": "node --import tsx --test scripts/test-estudio-credito.mjs",
     "test:parametros": "node --import tsx --test scripts/test-parametros-financieros.mjs",
     "test:certificados": "node --import tsx --test scripts/test-certificados.mjs",

@@ -1,3 +1,4 @@
+import { getLineasUsuario, listLineasNegocio, replaceLineasUsuario } from '../lineas-negocio/lineas-negocio.js';
 import { z } from 'zod';
 import { authenticateUser, changeUserPassword, createModule, createPermission, createRole, createSubmodule, createUser, hasUsers, getCurrentUser, ensureSecurityCatalog, getRolePermissions, listIdentificationTypes, listPermissions, listRoles, listUsers, listSecurityCatalogTree, listUserModuleAccessTree, replaceRolePermissions, replaceUserRoles, SecurityError, updatePermission, updateRole, updateUser } from './security.service.js';
 import { assertGestionSuperAdmin, getEstadoLicencia, PERMISO_SUPERADMIN } from '../plataforma/plataforma.service.js';
@@ -137,6 +138,17 @@ export async function securityRoutes(app) {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         await assertGestionSuperAdmin(request.user?.permissions, { userId: params.id, roleIds: body.roleIds.map(Number) });
         return replaceUserRoles(params.id, body.roleIds);
+    });
+    app.get('/lineas-negocio', { preHandler: [app.authenticate] }, async () => listLineasNegocio());
+    app.get('/usuarios/:id/lineas-negocio', { preHandler: [app.authenticate, requirePermission('usuarios:assign-roles')] }, async (request) => {
+        const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        return getLineasUsuario(params.id);
+    });
+    // No lines = the user sees every line.
+    app.put('/usuarios/:id/lineas-negocio', { preHandler: [app.authenticate, requirePermission('usuarios:assign-roles')] }, async (request) => {
+        const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        const body = parseBody(z.object({ lineaIds: z.array(z.coerce.number().int().positive()).max(50) }), request.body);
+        return replaceLineasUsuario(params.id, body.lineaIds);
     });
     app.get('/roles', { preHandler: [app.authenticate] }, async () => listRoles());
     app.post('/roles', { preHandler: [app.authenticate, requirePermission('roles:create')] }, async (request) => {

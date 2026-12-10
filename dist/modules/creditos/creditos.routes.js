@@ -1,3 +1,5 @@
+import { SecurityError } from '../security/security.service.js';
+import { lineasDeRequest, protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
 import { z } from 'zod';
 import { listCreditoEstudios, registrarEstudioCredito } from './estudio-credito.js';
 import { getSoporteClienteArchivo, listSoportesCliente, revisarSoporteCliente } from './soportes-cliente.js';
@@ -127,10 +129,17 @@ function requirePermission(permission) {
     };
 }
 export async function creditosRoutes(app) {
+    protegerPorLinea(app, {
+        '': 'credito', liquidaciones: 'liquidacion', desembolsos: 'desembolso', pagos: 'pago', etapas: 'etapa', documentos: 'documento',
+        'aprobaciones-empresa': 'aprobacionEmpresa', visaciones: 'visacion', 'documentos-adicionales': 'documentoAdicional', 'soportes-cliente': 'soporteCliente'
+    });
     ensurePermisosEtapa().catch((err) => app.log.error(err, 'No se pudieron crear los permisos por etapa'));
     app.get('/catalogos', { preHandler: [app.authenticate] }, async () => listCreditosCatalogs());
-    app.get('/', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async () => listCreditos());
-    app.get('/fondeo/opciones', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async () => listOpcionesFondeo());
+    app.get('/', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => listCreditos(await lineasDeRequest(request)));
+    app.get('/fondeo/opciones', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
+        const query = z.object({ creditoId: z.coerce.number().int().positive().optional() }).parse(request.query);
+        return listOpcionesFondeo(await lineasDeRequest(request), query.creditoId);
+    });
     app.post('/simular', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
         const body = simulacionSchema.parse(request.body);
         return simularCredito(body);
@@ -274,6 +283,9 @@ export async function creditosRoutes(app) {
         return asignarFondeoCredito(params.id, { ...body, usuarioId: user?.sub ? Number(user.sub) : null });
     });
     app.post('/recaudos/masivo', { preHandler: [app.authenticate, requirePermission('creditos:create')] }, async (request) => {
+        // shortcut: mass payments mix credits of several lines; until recaudo is split by line (phase B) only all-lines users may run it.
+        if (await lineasDeRequest(request))
+            throw new SecurityError('El recaudo masivo solo lo pueden registrar usuarios con acceso a todas las líneas de negocio', 403);
         const body = recaudoMasivoSchema.parse(request.body);
         const user = request.user;
         return registrarRecaudoMasivo({ ...body, usuarioId: user?.sub ? Number(user.sub) : null });
