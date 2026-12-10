@@ -161,6 +161,6 @@ export async function generarPdfCuentaCobro(c) {
             txt(page, l, M, y, 8.5, font, MUTED);
             y -= 11;
         }
-    pages.forEach((p, i) => txtR(p, `${c.consecutivo} · Página ${i + 1} de ${pages.length}`, right, M - 14, 7.5, font, MUTED));
+    pages.forEach((p, i) => txtR(p, `${c.consecutivo} · Generado con NOMIA · Página ${i + 1} de ${pages.length}`, right, M - 14, 7.5, font, MUTED));
     return Buffer.from(await pdf.save());
 }
