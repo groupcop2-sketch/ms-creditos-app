@@ -153,7 +153,7 @@ export async function construirCertificadoPdf(tipo, e, c, ev, corte, expedido) {
     const generado = new Intl.DateTimeFormat('es-CO', { timeZone: 'America/Bogota', dateStyle: 'short', timeStyle: 'short' }).format(expedido);
     const paginas = pdf.getPages();
     paginas.forEach((p, i) => {
-        const pie = `Documento generado electrónicamente el ${generado}  ·  Página ${i + 1} de ${paginas.length}`;
+        const pie = `Documento generado electrónicamente el ${generado} con NOMIA  ·  Página ${i + 1} de ${paginas.length}`;
         p.drawLine({ start: { x: M, y: 50 }, end: { x: W - M, y: 50 }, thickness: 0.5, color: LINEA });
         p.drawText(pie, { x: M, y: 36, size: 8, font, color: GRIS });
     });

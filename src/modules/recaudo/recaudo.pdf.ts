@@ -154,6 +154,6 @@ export async function generarPdfCuentaCobro(c: CuentaCobroPdf): Promise<Buffer> 
   ];
   for (const n of notas) for (const l of wrap(font, n, 8.5, right - M)) { txt(page, l, M, y, 8.5, font, MUTED); y -= 11; }
 
-  pages.forEach((p, i) => txtR(p, `${c.consecutivo} · Página ${i + 1} de ${pages.length}`, right, M - 14, 7.5, font, MUTED));
+  pages.forEach((p, i) => txtR(p, `${c.consecutivo} · Generado con NOMIA · Página ${i + 1} de ${pages.length}`, right, M - 14, 7.5, font, MUTED));
   return Buffer.from(await pdf.save());
 }

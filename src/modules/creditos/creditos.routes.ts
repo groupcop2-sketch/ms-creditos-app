@@ -8,6 +8,7 @@ import { getSoporteClienteArchivo, listSoportesCliente, revisarSoporteCliente } 
 import { getDocumentoAdicionalArchivo, listDocumentosAdicionales, subirDocumentoAdicional } from './documentos-adicionales.js';
 import { ensurePermisosEtapa, requirePermisoEtapa } from './permisos-etapa.js';
 import { TIPOS_CERTIFICADO } from './certificados.js';
+import { listTraslados, MOTIVOS_TRASLADO, trasladarPagaduria } from './traslados.js';
 import { guardarCuentaEgreso, listCuentasEgreso, siguienteNumeroEgreso } from './egresos.js';
 import {
   enviarCartaVisacion, getAprobacionEmpresa, getAprobacionEmpresaArchivo, getDatosVisacion, getVisacionPdf, listVisaciones,
@@ -217,6 +218,23 @@ export async function creditosRoutes(app: FastifyInstance) {
   app.get('/:id/etapas', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
     const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
     return listCreditoEtapas(params.id);
+  });
+
+  app.get('/:id/traslados', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    return listTraslados(params.id);
+  });
+
+  app.post('/:id/traslado-pagaduria', { preHandler: [app.authenticate, requirePermission('creditos:update')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const body = z.object({
+      idEmpresa: z.coerce.number().int().positive().nullable(),
+      fechaEfectiva: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      motivo: z.enum(MOTIVOS_TRASLADO),
+      observacion: z.string().max(1000).nullable().optional()
+    }).parse(request.body);
+    const user = request.user as JwtUserPayload | undefined;
+    return trasladarPagaduria(params.id, body, user?.sub ? Number(user.sub) : null);
   });
 
   app.get('/:id/expediente', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {

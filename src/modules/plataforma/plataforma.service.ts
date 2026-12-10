@@ -26,13 +26,13 @@ export function ensurePlataforma() {
     await pool.query(`
       create table if not exists "Creditos"."TBL_CONFIG_PLATAFORMA" (
         id smallint primary key default 1 check (id = 1),
-        nombre_comercial varchar(120) not null default 'Creditos App',
+        nombre_comercial varchar(120) not null default 'NOMIA',
         razon_social varchar(200) null,
         nit varchar(30) null,
         correo_soporte varchar(200) null,
         telefono varchar(40) null,
-        color_primario char(7) not null default '#14325c',
-        color_acento char(7) not null default '#c49a45',
+        color_primario char(7) not null default '#12284D',
+        color_acento char(7) not null default '#0FB37E',
         logo bytea null,
         logo_mime varchar(60) null,
         logo_actualizado timestamp without time zone null,
@@ -48,6 +48,12 @@ export function ensurePlataforma() {
       )
     `);
     await pool.query('insert into "Creditos"."TBL_CONFIG_PLATAFORMA" (id) values (1) on conflict (id) do nothing');
+    // The software is now NOMIA: an installation still on the old factory values (never customized) moves to the NOMIA defaults.
+    await pool.query(`
+      alter table "Creditos"."TBL_CONFIG_PLATAFORMA" alter column nombre_comercial set default 'NOMIA',
+        alter column color_primario set default '#12284D', alter column color_acento set default '#0FB37E';
+      update "Creditos"."TBL_CONFIG_PLATAFORMA" set nombre_comercial = 'NOMIA', color_primario = '#12284D', color_acento = '#0FB37E'
+      where id = 1 and nombre_comercial = 'Creditos App' and color_primario = '#14325c' and color_acento = '#c49a45';`);
     await seedSuperAdmin();
   })().catch((err) => { lista = null; throw err; });
   return lista;

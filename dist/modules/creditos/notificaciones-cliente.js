@@ -249,3 +249,48 @@ export async function notificarSolicitudPagaduria(creditoId) {
         return { enviado: false, detalle: err instanceof Error ? err.message : 'error' };
     }
 }
+/** Credit moved to a new pagaduría (or to cobro directo): tells the new company and the client. Never throws; logs each attempt. */
+export async function notificarTrasladoPagaduria(aviso) {
+    try {
+        const c = await pool.query(`select c.consecutivo, c.v_nombre_cliente as nombre, c.v_identificacion_cliente as identificacion, c.v_correo_cliente as correo_cliente,
+         coalesce((select q.valor_cuota from "Creditos"."TBL_CREDITO_CUOTAS" q where q.id_credito = c.id_credito and q.estado <> 'PAGADA' order by q.fecha_vencimiento limit 1), c.val_cuota_estimada) as cuota, e.v_razon_social as empresa,
+         coalesce(nullif(trim(e.v_contacto_correo), ''), nullif(trim(e.v_correo), '')) as correo_empresa,
+         coalesce((select sum(q.valor_cuota + q.valor_mora - q.valor_pagado) from "Creditos"."TBL_CREDITO_CUOTAS" q where q.id_credito = c.id_credito and q.estado <> 'PAGADA'), 0) as saldo
+       from "Creditos"."TBL_CREDITOS" c left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
+       where c.id_credito = $1`, [aviso.creditoId]);
+        const r = c.rows[0];
+        if (!r)
+            return;
+        const nombre = r.nombre.split(' ')[0] || r.nombre;
+        if (r.empresa) {
+            const filas = [['Crédito', r.consecutivo], ['Empleado', r.nombre], ['Identificación', r.identificacion],
+                ['Cuota mensual a descontar', pesos(r.cuota == null ? null : Number(r.cuota))], ['Saldo pendiente', pesos(Number(r.saldo))], ['A partir de', aviso.fechaEfectiva]];
+            const subject = `Traslado de libranza ${r.consecutivo} - ${r.nombre}`;
+            const text = [`Señores ${r.empresa},`, '', 'Les informamos que el siguiente crédito por libranza de un empleado suyo queda a cargo de su pagaduría para el descuento por nómina:', '',
+                ...filas.map(([k, v]) => `${k}: ${v}`), '', 'Recibirán la cuenta de cobro de cada periodo con esta cuota incluida.'].join('\n');
+            const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#0f1a2a;max-width:560px">
+        <p>Señores <strong>${esc(r.empresa)}</strong>,</p>
+        <p>Les informamos que el siguiente crédito por libranza de un empleado suyo queda a cargo de su pagaduría para el descuento por nómina:</p>
+        <table style="border-collapse:collapse;width:100%;margin:12px 0">
+          ${filas.map(([k, v]) => `<tr><td style="padding:8px;border-bottom:1px solid #e4e7ec;color:#5a6577">${k}</td><td style="padding:8px;border-bottom:1px solid #e4e7ec"><strong>${esc(v)}</strong></td></tr>`).join('')}
+        </table>
+        <p>Recibirán la cuenta de cobro de cada periodo con esta cuota incluida.</p>
+      </div>`;
+            await enviarYRegistrar(aviso.creditoId, r.correo_empresa, 'la pagaduría no tiene correo registrado', { subject, text, html }, ['CORREO_PAGADURIA_ENVIADO', 'CORREO_PAGADURIA_NO_ENVIADO'], `Aviso de traslado a la pagaduría ${r.empresa}`, aviso.usuarioId);
+        }
+        const destino = r.empresa ? `a la pagaduría de ${r.empresa}, que descontará la cuota por nómina` : 'a cobro directo: mientras no tengas un nuevo empleador, pagarás la cuota directamente';
+        const subject = `Tu crédito ${r.consecutivo} cambió de pagaduría`;
+        const text = [`Hola ${nombre},`, '', `Desde el ${aviso.fechaEfectiva} tu crédito ${r.consecutivo} pasó ${destino}.`,
+            `Saldo pendiente: ${pesos(Number(r.saldo))}.`, '', 'Si tienes dudas, responde a este correo.'].join('\n');
+        const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#0f1a2a;max-width:560px">
+      <p>Hola ${esc(nombre)},</p>
+      <p>Desde el <strong>${esc(aviso.fechaEfectiva)}</strong> tu crédito <strong>${esc(r.consecutivo)}</strong> pasó ${esc(destino)}.</p>
+      <p>Saldo pendiente: <strong>${esc(pesos(Number(r.saldo)))}</strong>.</p>
+      <p style="color:#5a6577">Si tienes dudas, responde a este correo.</p>
+    </div>`;
+        await enviarYRegistrar(aviso.creditoId, r.correo_cliente?.trim(), 'el cliente no tiene correo registrado', { subject, text, html }, ['CORREO_CLIENTE_ENVIADO', 'CORREO_CLIENTE_NO_ENVIADO'], `Aviso de traslado (antes: ${aviso.empresaAnterior ?? 'cobro directo'})`, aviso.usuarioId);
+    }
+    catch {
+        // Notices never break the transfer itself.
+    }
+}

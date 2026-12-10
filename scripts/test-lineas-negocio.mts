@@ -36,7 +36,8 @@ try {
   await run('update "Creditos"."TBL_PRODUCTOS_CREDITO" set id_linea_negocio = $1 where id_producto_credito = 11', [mtb]);
   const creditoMtb = (await run('select id_credito from "Creditos"."TBL_CREDITOS" where id_producto_credito = 11 limit 1')).rows[0]?.id_credito;
   const otro = (await run('select c.id_credito, (select id_credito_etapa from "Creditos"."TBL_CREDITO_ETAPAS" e where e.id_credito = c.id_credito limit 1) as etapa from "Creditos"."TBL_CREDITOS" c where c.id_producto_credito <> 11 and exists (select 1 from "Creditos"."TBL_CREDITO_ETAPAS" e where e.id_credito = c.id_credito) limit 1')).rows[0];
-  const [usuarioMtb, usuarioTodo] = (await run('select id_usuario from "Creditos"."TBL_USUARIOS" order by id_usuario limit 2')).rows.map((r: any) => r.id_usuario);
+  const usuarioTodo = (await run('select u.id_usuario from "Creditos"."TBL_USUARIOS" u where not exists (select 1 from "Creditos"."TBL_USUARIO_LINEAS_NEGOCIO" ul where ul.id_usuario = u.id_usuario) order by u.id_usuario limit 1')).rows[0]?.id_usuario;
+  const usuarioMtb = (await run('select id_usuario from "Creditos"."TBL_USUARIOS" where id_usuario <> $1 order by id_usuario limit 1', [usuarioTodo ?? 0])).rows[0]?.id_usuario;
   assert.ok(creditoMtb && otro?.id_credito && otro.etapa && usuarioMtb && usuarioTodo, 'faltan datos de prueba: ' + JSON.stringify({ creditoMtb, otro, usuarioMtb, usuarioTodo }));
   await replaceLineasUsuario(usuarioMtb, [mtb]);
 
