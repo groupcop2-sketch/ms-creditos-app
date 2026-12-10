@@ -8,6 +8,7 @@ const productoSchema = z.object({
     idTipoCredito: z.coerce.number().int().positive(),
     tipoTasa: z.enum(['FIJA', 'DIFERENCIAL', 'VARIABLE']).nullable().optional(),
     idLibranzera: z.coerce.number().int().positive().nullable().optional(),
+    idLineaNegocio: z.coerce.number().int().positive().nullable().optional(),
     montoMinimo: z.coerce.number().nonnegative().nullable().optional(),
     montoMaximo: z.coerce.number().nonnegative().nullable().optional(),
     salarioMinimo: z.coerce.number().nonnegative().nullable().optional(),

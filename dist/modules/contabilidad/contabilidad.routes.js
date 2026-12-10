@@ -1,3 +1,4 @@
+import { protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
 import { z } from 'zod';
 import { contabilidadService } from './contabilidad.service.js';
 import { pool } from '../../lib/db.js';
@@ -25,6 +26,7 @@ const sincronizarRecaudoSchema = z.object({
     fechaPago: z.string().optional()
 });
 export async function contabilidadRoutes(app) {
+    protegerPorLinea(app, { creditos: 'credito' });
     // 1. Estado y diagnóstico de conexión con la API de Contabilidad
     app.get('/status', {
         schema: {

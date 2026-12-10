@@ -2,6 +2,7 @@ import { calcularProducto } from './calculo-producto.js';
 import { ensureCreditoEstudiosTable, hasEstudioCredito } from './estudio-credito.js';
 import { assertEtapaAbierta, countSoportesClientePendientes, esEtapaEstudio } from './soportes-cliente.js';
 import { ensureEgresosSchema, formatNumeroEgreso } from './egresos.js';
+import { condicionLinea, ensureLineasNegocio, inversionistaEnLineaSql } from '../lineas-negocio/lineas-negocio.js';
 import { notificarEtapaAprobadaCliente, notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
 import { assertAprobacionEmpresa } from './visacion.js';
 import { assertPermisoEtapa } from './permisos-etapa.js';
@@ -864,9 +865,11 @@ export async function listCreditosCatalogs() {
         };
     });
 }
-export async function listCreditos() {
+/** `lineas`: business lines the user is limited to (null = all). */
+export async function listCreditos(lineas = null) {
     return withClient(async (client) => {
-        const result = await client.query(`${creditoSelect} order by c.fec_radicacion desc, c.id_credito desc`);
+        const params = [];
+        const result = await client.query(`${creditoSelect} where ${condicionLinea(lineas, params)} order by c.fec_radicacion desc, c.id_credito desc`, params);
         return result.rows.map(mapCredito);
     });
 }
@@ -1725,9 +1728,17 @@ export async function updateCreditoEtapa(etapaId, input) {
         }
     });
 }
-export async function listOpcionesFondeo() {
+/** Investments with balance; `lineas` limits to the user's lines, `creditoId` to investors of that credit's line. */
+export async function listOpcionesFondeo(lineas = null, creditoId) {
     return withClient(async (client) => {
         await ensureCreditoFondeoTable(client);
+        await ensureLineasNegocio();
+        const params = [];
+        let lineaCredito = 'true';
+        if (creditoId) {
+            params.push(creditoId);
+            lineaCredito = `i.id_linea_negocio = (select p.id_linea_negocio from "Creditos"."TBL_CREDITOS" c inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito where c.id_credito = $${params.length})`;
+        }
         const result = await client.query(`select inv.id_inversion, inv.id_inversionista, i.v_nombre_completo as inversionista,
         inv.fec_inversion::text as fecha_inversion, inv.val_monto as monto_inversion,
         coalesce(sum(f.valor_asignado), 0)::numeric as monto_asignado,
@@ -1736,9 +1747,10 @@ export async function listOpcionesFondeo() {
        from "Creditos"."TBL_INVERSIONES" inv
        inner join "Creditos"."TBL_INVERSIONISTAS" i on i.id_inversionista = inv.id_inversionista
        left join "Creditos"."TBL_CREDITO_FONDEO" f on f.id_inversion = inv.id_inversion
+       where ${inversionistaEnLineaSql(lineas, 'i.id_inversionista')} and ${lineaCredito}
        group by inv.id_inversion, inv.id_inversionista, i.v_nombre_completo, inv.fec_inversion, inv.val_monto, inv.val_taza, inv.num_plazo
        having (inv.val_monto - coalesce(sum(f.valor_asignado), 0)) > 0
-       order by i.v_nombre_completo, inv.fec_inversion`);
+       order by i.v_nombre_completo, inv.fec_inversion`, params);
         return result.rows.map((row) => ({
             idInversion: row.id_inversion,
             idInversionista: row.id_inversionista,
@@ -1751,6 +1763,15 @@ export async function listOpcionesFondeo() {
             plazo: row.plazo
         }));
     });
+}
+/** Each line is funded only with its own partners' money (e.g. MTB credits with the MTB partner's investments). */
+async function assertFondeoMismaLinea(client, creditoId, idInversion) {
+    await ensureLineasNegocio();
+    const r = await client.query(`select (select p.id_linea_negocio from "Creditos"."TBL_CREDITOS" c inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito where c.id_credito = $1) as credito,
+       (select i.id_linea_negocio from "Creditos"."TBL_INVERSIONES" inv inner join "Creditos"."TBL_INVERSIONISTAS" i on i.id_inversionista = inv.id_inversionista where inv.id_inversion = $2) as inversion`, [creditoId, idInversion]);
+    if (r.rows[0]?.credito !== r.rows[0]?.inversion) {
+        throw new SecurityError('La inversion es de un socio de otra linea de negocio: este credito solo se puede fondear con inversiones de su linea', 400);
+    }
 }
 export async function asignarFondeoCredito(creditoId, input) {
     return withClient(async (client) => {
@@ -1765,15 +1786,14 @@ export async function asignarFondeoCredito(creditoId, input) {
                 throw new SecurityError('El valor de fondeo debe ser mayor a cero', 400);
             }
             const inversion = await client.query(`select inv.id_inversion, i.v_nombre_completo as inversionista,
-          (inv.val_monto - coalesce(sum(f.valor_asignado), 0))::numeric as saldo_disponible
+          (inv.val_monto - coalesce((select sum(f.valor_asignado) from "Creditos"."TBL_CREDITO_FONDEO" f where f.id_inversion = inv.id_inversion), 0))::numeric as saldo_disponible
          from "Creditos"."TBL_INVERSIONES" inv
          inner join "Creditos"."TBL_INVERSIONISTAS" i on i.id_inversionista = inv.id_inversionista
-         left join "Creditos"."TBL_CREDITO_FONDEO" f on f.id_inversion = inv.id_inversion
          where inv.id_inversion = $1
-         group by inv.id_inversion, inv.val_monto, i.v_nombre_completo
          for update of inv`, [input.idInversion]);
             if (!inversion.rowCount)
                 throw new SecurityError('Inversion no encontrada', 404);
+            await assertFondeoMismaLinea(client, creditoId, input.idInversion);
             const saldo = Number(inversion.rows[0].saldo_disponible);
             if (input.valorAsignado > saldo) {
                 throw new SecurityError(`La inversion solo tiene ${saldo} disponible para fondear`, 400);
@@ -2204,15 +2224,14 @@ export async function registrarDesembolso(creditoId, input) {
                     throw new SecurityError('El valor fondeado debe ser mayor a cero', 400);
                 }
                 const inversion = await client.query(`select inv.id_inversion, i.v_nombre_completo as inversionista,
-            (inv.val_monto - coalesce(sum(f.valor_asignado), 0))::numeric as saldo_disponible
+            (inv.val_monto - coalesce((select sum(f.valor_asignado) from "Creditos"."TBL_CREDITO_FONDEO" f where f.id_inversion = inv.id_inversion), 0))::numeric as saldo_disponible
            from "Creditos"."TBL_INVERSIONES" inv
            inner join "Creditos"."TBL_INVERSIONISTAS" i on i.id_inversionista = inv.id_inversionista
-           left join "Creditos"."TBL_CREDITO_FONDEO" f on f.id_inversion = inv.id_inversion
            where inv.id_inversion = $1
-           group by inv.id_inversion, inv.val_monto, i.v_nombre_completo
            for update of inv`, [input.idInversion]);
                 if (!inversion.rowCount)
                     throw new SecurityError('Inversion no encontrada', 404);
+                await assertFondeoMismaLinea(client, creditoId, input.idInversion);
                 const saldo = Number(inversion.rows[0].saldo_disponible);
                 if (valorFondeo > saldo) {
                     throw new SecurityError(`La inversion solo tiene ${saldo} disponible para fondear`, 400);

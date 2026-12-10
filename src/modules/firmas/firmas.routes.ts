@@ -1,3 +1,4 @@
+import { protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
@@ -24,6 +25,7 @@ function requirePermission(permission: string) {
 }
 
 export async function firmasRoutes(app: FastifyInstance) {
+  protegerPorLinea(app, { creditos: 'credito', '': 'firma' });
   app.post('/webhooks/zapsign', async (request, reply) => {
     const query = z.object({ secret: z.string().optional() }).parse(request.query);
     const headerSecret = request.headers['x-zapsign-secret'];

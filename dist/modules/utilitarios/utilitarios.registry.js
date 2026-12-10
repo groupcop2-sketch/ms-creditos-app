@@ -29,6 +29,8 @@ export const CATALOGOS = [
     { key: 'letras-direccion', grupo: 'Ubicación y direcciones', titulo: 'Letras de dirección', descripcion: 'Letras y complementos (A, B, BIS…) de una dirección.',
         tabla: 'TBL_LETRA_DIR', id: 'id_letra_dir', etiqueta: 'des_letra', campos: [{ col: 'des_letra', label: 'Letra', max: 10, requerido: true, mayus: true }], activo: { tipo: 'bool', col: 'activo' } },
     // Créditos
+    { key: 'lineas-negocio', grupo: 'Créditos', titulo: 'Líneas de negocio', descripcion: 'P&S, MTB… Cada producto pertenece a una línea; los usuarios con líneas asignadas solo ven los créditos de esas líneas.',
+        tabla: 'TBL_LINEAS_NEGOCIO', id: 'id_linea_negocio', etiqueta: 'v_nombre', campos: [{ col: 'v_nombre', label: 'Línea', max: 80, requerido: true }], activo: { tipo: 'bool', col: 'activo' } },
     { key: 'tipos-credito', grupo: 'Créditos', titulo: 'Tipos de crédito', descripcion: 'Clasificación de los productos de crédito (libranza, consumo…).',
         tabla: 'TBL_TIPOS_CREDITO', id: 'id_tipo_credito', etiqueta: 'des_tipo_credito', campos: [desc('des_tipo_credito')], activo: { tipo: 'bool', col: 'activo' } },
     { key: 'tipos-atributo', grupo: 'Créditos', titulo: 'Tipos de atributo', descripcion: 'Clases de atributos de cálculo de un producto.',

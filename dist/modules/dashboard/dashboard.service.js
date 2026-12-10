@@ -1,3 +1,4 @@
+import { enLineaSql, ensureLineasNegocio, inversionistaEnLineaSql } from '../lineas-negocio/lineas-negocio.js';
 import { pool } from '../../lib/db.js';
 async function ensureCarteraReportColumns() {
     await pool.query(`
@@ -94,12 +95,15 @@ async function ensureOperationalDashboardTables() {
     )
   `);
 }
-export async function getDashboardGerencial(filters) {
+export async function getDashboardGerencial(filters, lineas = null) {
+    await ensureLineasNegocio();
+    const L = (col) => enLineaSql(lineas, col);
     await ensureCarteraReportColumns();
     await ensureOperationalDashboardTables();
     const params = [filters.fechaInicio || null, filters.fechaFin || null];
     const creditFilter = `($1::date is null or c.fec_radicacion::date >= $1::date)
-    and ($2::date is null or c.fec_radicacion::date <= $2::date)`;
+    and ($2::date is null or c.fec_radicacion::date <= $2::date)
+    and ${L('c.id_credito')}`;
     const [indicators, investors, states, monthly, companies, products, carteraResumen, vencida, proximos, recaudoMensual, carteraEmpresas, carteraProductos, carteraSocios, desembolsos, comitePendiente, liquidacionesPendientes, documentosPendientes, moraEdades, pendientesRol, recaudoPagaduria] = await Promise.all([
         pool.query(`select count(*)::int as solicitudes,
         coalesce(sum(c.val_monto_solicitado), 0)::numeric as monto_solicitado,
@@ -109,7 +113,8 @@ export async function getDashboardGerencial(filters) {
        from "Creditos"."TBL_CREDITOS" c where ${creditFilter}`, params),
         pool.query(`select coalesce(sum(val_monto), 0)::numeric as capital
        from "Creditos"."TBL_INVERSIONES"
-       where ($1::date is null or fec_inversion::date >= $1::date)
+       where ${inversionistaEnLineaSql(lineas, 'id_inversionista')}
+         and ($1::date is null or fec_inversion::date >= $1::date)
          and ($2::date is null or fec_inversion::date <= $2::date)`, params),
         pool.query(`select coalesce(c.v_estado_solicitud, 'SOLICITADO') as estado,
         count(*)::int as cantidad, coalesce(sum(c.val_monto_solicitado), 0)::numeric as monto
@@ -136,24 +141,24 @@ export async function getDashboardGerencial(filters) {
         pool.query(`select
         coalesce((select sum(greatest(q.valor_cuota + q.valor_mora - q.valor_pagado, 0))
           from "Creditos"."TBL_CREDITO_CUOTAS" q
-          where q.estado in ('VENCIDA', 'EN_MORA')), 0)::numeric as cartera_vencida,
+          where q.estado in ('VENCIDA', 'EN_MORA') and ${L('q.id_credito')}), 0)::numeric as cartera_vencida,
         coalesce((select sum(greatest(q.valor_cuota + q.valor_mora - q.valor_pagado, 0))
           from "Creditos"."TBL_CREDITO_CUOTAS" q
-          where q.estado <> 'PAGADA' and q.fecha_vencimiento between current_date and current_date + interval '15 days'), 0)::numeric as proximos_vencimientos,
+          where q.estado <> 'PAGADA' and ${L('q.id_credito')} and q.fecha_vencimiento between current_date and current_date + interval '15 days'), 0)::numeric as proximos_vencimientos,
         coalesce((select sum(p.valor_pago - p.saldo_favor)
           from "Creditos"."TBL_CREDITO_PAGOS" p
-          where p.fecha_pago = current_date), 0)::numeric as recaudo_hoy,
+          where p.fecha_pago = current_date and ${L('p.id_credito')}), 0)::numeric as recaudo_hoy,
         coalesce((select sum(p.valor_pago - p.saldo_favor)
           from "Creditos"."TBL_CREDITO_PAGOS" p
-          where date_trunc('month', p.fecha_pago::timestamp) = date_trunc('month', current_date::timestamp)), 0)::numeric as recaudo_mes,
-        coalesce((select sum(p.saldo_favor) from "Creditos"."TBL_CREDITO_PAGOS" p), 0)::numeric as saldo_favor`),
+          where ${L('p.id_credito')} and date_trunc('month', p.fecha_pago::timestamp) = date_trunc('month', current_date::timestamp)), 0)::numeric as recaudo_mes,
+        coalesce((select sum(p.saldo_favor) from "Creditos"."TBL_CREDITO_PAGOS" p where ${L('p.id_credito')}), 0)::numeric as saldo_favor`),
         pool.query(`select c.consecutivo as credito, c.v_nombre_cliente as cliente, coalesce(e.v_razon_social, 'Sin empresa') as empresa,
         min(q.fecha_vencimiento)::text as fecha_vencimiento, max(q.dias_mora)::int as dias_mora,
         sum(greatest(q.valor_cuota + q.valor_mora - q.valor_pagado, 0))::numeric as saldo
        from "Creditos"."TBL_CREDITO_CUOTAS" q
        inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = q.id_credito
        left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
-       where q.estado in ('VENCIDA', 'EN_MORA')
+       where q.estado in ('VENCIDA', 'EN_MORA') and ${L('q.id_credito')}
        group by c.consecutivo, c.v_nombre_cliente, coalesce(e.v_razon_social, 'Sin empresa')
        order by saldo desc limit 10`),
         pool.query(`select c.consecutivo as credito, c.v_nombre_cliente as cliente, pc.nombre as producto,
@@ -162,13 +167,13 @@ export async function getDashboardGerencial(filters) {
        from "Creditos"."TBL_CREDITO_CUOTAS" q
        inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = q.id_credito
        inner join "Creditos"."TBL_PRODUCTOS_CREDITO" pc on pc.id_producto_credito = c.id_producto_credito
-       where q.estado <> 'PAGADA' and q.fecha_vencimiento between current_date and current_date + interval '15 days'
+       where q.estado <> 'PAGADA' and ${L('q.id_credito')} and q.fecha_vencimiento between current_date and current_date + interval '15 days'
        order by q.fecha_vencimiento, saldo desc limit 10`),
         pool.query(`select to_char(date_trunc('month', fecha_pago), 'YYYY-MM') as periodo,
         coalesce(sum(valor_pago - saldo_favor), 0)::numeric as valor,
         coalesce(sum(saldo_favor), 0)::numeric as saldo_favor
        from "Creditos"."TBL_CREDITO_PAGOS"
-       where ($1::date is null or fecha_pago >= $1::date)
+       where ${L('id_credito')} and ($1::date is null or fecha_pago >= $1::date)
          and ($2::date is null or fecha_pago <= $2::date)
        group by date_trunc('month', fecha_pago)
        order by date_trunc('month', fecha_pago)`, params),
@@ -178,7 +183,7 @@ export async function getDashboardGerencial(filters) {
        from "Creditos"."TBL_CREDITO_CUOTAS" q
        inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = q.id_credito
        left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
-       where q.estado <> 'PAGADA'
+       where q.estado <> 'PAGADA' and ${L('q.id_credito')}
        group by coalesce(e.v_razon_social, 'Sin empresa')
        order by saldo desc limit 10`),
         pool.query(`select pc.nombre, count(distinct c.id_credito)::int as cantidad,
@@ -187,7 +192,7 @@ export async function getDashboardGerencial(filters) {
        from "Creditos"."TBL_CREDITO_CUOTAS" q
        inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = q.id_credito
        inner join "Creditos"."TBL_PRODUCTOS_CREDITO" pc on pc.id_producto_credito = c.id_producto_credito
-       where q.estado <> 'PAGADA'
+       where q.estado <> 'PAGADA' and ${L('q.id_credito')}
        group by pc.nombre
        order by saldo desc limit 10`),
         pool.query(`select i.v_nombre_completo as nombre, count(distinct f.id_credito)::int as cantidad,
@@ -197,30 +202,30 @@ export async function getDashboardGerencial(filters) {
        inner join "Creditos"."TBL_INVERSIONISTAS" i on i.id_inversionista = inv.id_inversionista
        inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = f.id_credito
        inner join "Creditos"."TBL_CREDITO_CUOTAS" q on q.id_credito = c.id_credito
-       where q.estado <> 'PAGADA'
+       where q.estado <> 'PAGADA' and ${L('q.id_credito')}
        group by i.v_nombre_completo
        order by saldo desc limit 10`),
         pool.query(`select count(*)::int as cantidad,
         coalesce(sum(valor_desembolso), 0)::numeric as valor,
         count(*) filter (where comprobante_pago is null or comprobante_pago = '')::int as pendientes_comprobante
        from "Creditos"."TBL_CREDITO_DESEMBOLSOS"
-       where estado_desembolso <> 'ANULADO'
+       where estado_desembolso <> 'ANULADO' and ${L('id_credito')}
          and ($1::date is null or fecha_desembolso >= $1::date)
          and ($2::date is null or fecha_desembolso <= $2::date)`, params),
         pool.query(`select count(distinct c.id_credito)::int as cantidad,
         coalesce(sum(c.val_monto_solicitado), 0)::numeric as monto
        from "Creditos"."TBL_CREDITOS" c
-       where c.v_estado_solicitud = 'COMITE_PENDIENTE'`),
+       where c.v_estado_solicitud = 'COMITE_PENDIENTE' and ${L('c.id_credito')}`),
         pool.query(`select count(*)::int as cantidad, coalesce(sum(l.valor_desembolso), 0)::numeric as valor_desembolso
        from "Creditos"."TBL_CREDITO_LIQUIDACIONES_FINALES" l
-       where l.estado = 'VIGENTE'
+       where l.estado = 'VIGENTE' and ${L('l.id_credito')}
          and not exists (
            select 1 from "Creditos"."TBL_CREDITO_DESEMBOLSOS" d
            where d.id_credito = l.id_credito and d.estado_desembolso <> 'ANULADO'
          )`),
         pool.query(`select count(*)::int as cantidad
        from "Creditos"."TBL_CREDITO_DOCUMENTOS"
-       where estado_documento not in ('APROBADO', 'VALIDADO')`).catch(() => ({ rows: [{ cantidad: '0' }] })),
+       where estado_documento not in ('APROBADO', 'VALIDADO') and ${L('id_credito')}`).catch(() => ({ rows: [{ cantidad: '0' }] })),
         pool.query(`select case
           when q.dias_mora between 1 and 30 then '1-30'
           when q.dias_mora between 31 and 60 then '31-60'
@@ -231,7 +236,7 @@ export async function getDashboardGerencial(filters) {
         count(distinct q.id_credito)::int as cantidad,
         coalesce(sum(greatest(q.valor_cuota + q.valor_mora - q.valor_pagado, 0)), 0)::numeric as saldo
        from "Creditos"."TBL_CREDITO_CUOTAS" q
-       where q.estado <> 'PAGADA'
+       where q.estado <> 'PAGADA' and ${L('q.id_credito')}
        group by 1
        order by min(q.dias_mora)`),
         pool.query(`select case
@@ -245,7 +250,7 @@ export async function getDashboardGerencial(filters) {
         count(*)::int as cantidad,
         coalesce(sum(c.val_monto_solicitado), 0)::numeric as valor
        from "Creditos"."TBL_CREDITOS" c
-       where coalesce(c.v_estado_solicitud, '') not in ('RECHAZADO', 'CANCELADO', 'PAGADO')
+       where coalesce(c.v_estado_solicitud, '') not in ('RECHAZADO', 'CANCELADO', 'PAGADO') and ${L('c.id_credito')}
        group by 1
        order by cantidad desc`),
         pool.query(`select coalesce(e.v_razon_social, 'Sin empresa') as nombre,
@@ -254,7 +259,7 @@ export async function getDashboardGerencial(filters) {
        from "Creditos"."TBL_CREDITO_PAGOS" p
        inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = p.id_credito
        left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
-       where ($1::date is null or p.fecha_pago >= $1::date)
+       where ${L('c.id_credito')} and ($1::date is null or p.fecha_pago >= $1::date)
          and ($2::date is null or p.fecha_pago <= $2::date)
        group by coalesce(e.v_razon_social, 'Sin empresa')
        order by valor desc limit 8`, params)
@@ -309,7 +314,9 @@ export async function getDashboardGerencial(filters) {
         alertas
     };
 }
-export async function getReporteCartera(filters) {
+export async function getReporteCartera(filters, lineas = null) {
+    await ensureLineasNegocio();
+    const L = (col) => enLineaSql(lineas, col);
     await ensureCarteraReportColumns();
     const params = [
         filters.fechaInicio || null,
@@ -328,19 +335,20 @@ export async function getReporteCartera(filters) {
       inner join "Creditos"."TBL_INVERSIONES" ix on ix.id_inversion = fx.id_inversion
       where fx.id_credito = c.id_credito and ix.id_inversionista = $5::int
     ))
-    and ($6::varchar is null or q.estado = $6::varchar)`;
+    and ($6::varchar is null or q.estado = $6::varchar)
+    and ${L('c.id_credito')}`;
     const [catalogos, resumen, cuotas, recaudos, empresas, productos, socios] = await Promise.all([
         Promise.all([
             pool.query('select id_empresa as id, v_razon_social as nombre from "Creditos"."TBL_EMPRESAS" order by v_razon_social'),
-            pool.query('select id_producto_credito as id, nombre from "Creditos"."TBL_PRODUCTOS_CREDITO" order by nombre'),
-            pool.query('select id_inversionista as id, v_nombre_completo as nombre from "Creditos"."TBL_INVERSIONISTAS" order by v_nombre_completo')
+            pool.query(`select id_producto_credito as id, nombre from "Creditos"."TBL_PRODUCTOS_CREDITO" where ${lineas ? (lineas.length ? `id_linea_negocio in (${lineas.map(Number).join(',')})` : 'false') : 'true'} order by nombre`),
+            pool.query(`select id_inversionista as id, v_nombre_completo as nombre from "Creditos"."TBL_INVERSIONISTAS" where ${inversionistaEnLineaSql(lineas, 'id_inversionista')} order by v_nombre_completo`)
         ]),
         pool.query(`select
         coalesce(sum(greatest(q.valor_cuota + q.valor_mora - q.valor_pagado, 0)), 0)::numeric as saldo_total,
         coalesce(sum(case when q.estado in ('VENCIDA', 'EN_MORA') then greatest(q.valor_cuota + q.valor_mora - q.valor_pagado, 0) else 0 end), 0)::numeric as saldo_vencido,
         coalesce(sum(case when q.estado <> 'PAGADA' and q.fecha_vencimiento between current_date and current_date + interval '15 days' then greatest(q.valor_cuota + q.valor_mora - q.valor_pagado, 0) else 0 end), 0)::numeric as saldo_proximo,
         count(*) filter (where q.estado <> 'PAGADA')::int as cuotas_pendientes,
-        coalesce((select sum(p.saldo_favor) from "Creditos"."TBL_CREDITO_PAGOS" p), 0)::numeric as saldo_favor
+        coalesce((select sum(p.saldo_favor) from "Creditos"."TBL_CREDITO_PAGOS" p where ${L('p.id_credito')}), 0)::numeric as saldo_favor
        from "Creditos"."TBL_CREDITO_CUOTAS" q
        inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = q.id_credito
        where ${cuotaFilter}`, params),
@@ -360,7 +368,7 @@ export async function getReporteCartera(filters) {
         p.valor_pago, p.saldo_favor, p.medio_pago
        from "Creditos"."TBL_CREDITO_PAGOS" p
        inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = p.id_credito
-       where ($1::date is null or p.fecha_pago >= $1::date)
+       where ${L('c.id_credito')} and ($1::date is null or p.fecha_pago >= $1::date)
          and ($2::date is null or p.fecha_pago <= $2::date)
          and ($3::int is null or c.id_empresa = $3::int)
          and ($4::int is null or c.id_producto_credito = $4::int)

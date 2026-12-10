@@ -1,3 +1,4 @@
+import { ensureLineasNegocio, inversionistaEnLineaSql } from '../lineas-negocio/lineas-negocio.js';
 import type { ClientLike } from '../../lib/db.js';
 import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
@@ -8,6 +9,8 @@ interface Queryable {
 
 export interface CreateSocioInput {
   identificacion: string;
+  /** Business line of the partner (P&S, MTB…); omitted keeps the current one, or the main line for new partners. */
+  idLineaNegocio?: number | null;
   primerNombre: string;
   segundoNombre?: string | null;
   primerApellido: string;
@@ -50,6 +53,8 @@ export interface CreateDireccionInput {
 
 interface SocioRow {
   id_inversionista: number;
+  id_linea_negocio?: number | null;
+  linea_negocio?: string | null;
   v_identificacion: string;
   v_primer_nombre: string;
   v_seg_nombre: string;
@@ -152,6 +157,7 @@ async function ensureCreditoFondeoTable(client: ClientLike) {
 }
 
 async function ensureInversionistasTableShape(client: ClientLike) {
+  await ensureLineasNegocio();
   await client.query(`
     alter table "Creditos"."TBL_INVERSIONISTAS"
       alter column v_primer_nombre type varchar(80),
@@ -294,6 +300,8 @@ function buildFullName(input: CreateSocioInput) {
 function mapSocio(row: SocioRow) {
   return {
     id: row.id_inversionista,
+    idLineaNegocio: row.id_linea_negocio ?? null,
+    lineaNegocio: row.linea_negocio ?? null,
     identificacion: row.v_identificacion,
     primerNombre: row.v_primer_nombre,
     segundoNombre: row.v_seg_nombre,
@@ -349,7 +357,8 @@ function mapInversion(row: InversionRow) {
 }
 
 const socioSelect = `
-  select i.*, c.v_nom_ciudad as ciudad, e.v_descripcion as estado,
+  select i.*, (select ln.v_nombre from "Creditos"."TBL_LINEAS_NEGOCIO" ln where ln.id_linea_negocio = i.id_linea_negocio) as linea_negocio,
+    c.v_nom_ciudad as ciudad, e.v_descripcion as estado,
     ti.v_sigla_identificacion as tipo_identificacion,
     dir.id_direccion,
     to_jsonb(dir) as dir_json,
@@ -433,11 +442,12 @@ export async function listSociosCatalogs() {
   });
 }
 
-export async function listSocios() {
+/** `lineas`: business lines the user is limited to (null = all). */
+export async function listSocios(lineas: number[] | null = null) {
   return withClient(async (client) => {
     await ensureCreditoFondeoTable(client);
     await ensureInversionistasTableShape(client);
-    const result = await client.query<SocioRow>(`${socioSelect} order by i.v_nombre_completo`);
+    const result = await client.query<SocioRow>(`${socioSelect} where ${inversionistaEnLineaSql(lineas, 'i.id_inversionista')} order by i.v_nombre_completo`);
     return result.rows.map(mapSocio);
   });
 }
@@ -509,6 +519,7 @@ export async function createSocio(input: CreateSocioInput) {
         );
       }
 
+      if (input.idLineaNegocio) await client.query('update "Creditos"."TBL_INVERSIONISTAS" set id_linea_negocio = $2 where id_inversionista = $1', [created.rows[0].id_inversionista, input.idLineaNegocio]);
       const result = await client.query<SocioRow>(`${socioSelect} where i.id_inversionista = $1`, [created.rows[0].id_inversionista]);
       await client.query('commit');
       return mapSocio(result.rows[0]);
@@ -586,6 +597,7 @@ export async function updateSocio(socioId: number, input: CreateSocioInput) {
         );
       }
 
+      if (input.idLineaNegocio) await client.query('update "Creditos"."TBL_INVERSIONISTAS" set id_linea_negocio = $2 where id_inversionista = $1', [socioId, input.idLineaNegocio]);
       const result = await client.query<SocioRow>(`${socioSelect} where i.id_inversionista = $1`, [socioId]);
       await client.query('commit');
       return mapSocio(result.rows[0]);
@@ -612,9 +624,10 @@ export async function updateSocioEstado(socioId: number, activo: boolean) {
   });
 }
 
-export async function listInversiones(socioId?: number) {
+export async function listInversiones(socioId?: number, lineas: number[] | null = null) {
   return withClient(async (client) => {
     await ensureCreditoFondeoTable(client);
+    await ensureLineasNegocio();
     const result = await client.query<InversionRow>(
       `select inv.*, e.v_descripcion as estado, tasa.v_nombre as tasa_nombre,
         coalesce(sum(f.valor_asignado), 0)::numeric as monto_asignado,
@@ -625,7 +638,7 @@ export async function listInversiones(socioId?: number) {
        left join "Creditos"."TBL_TASAS_INVERSION" tasa on tasa.id_tasa_inversion = inv.id_tasa_inversion
        left join "Creditos"."TBL_CREDITO_FONDEO" f on f.id_inversion = inv.id_inversion
        left join "Creditos"."TBL_CREDITOS" c on c.id_credito = f.id_credito
-       where ($1::int is null or inv.id_inversionista = $1)
+       where ($1::int is null or inv.id_inversionista = $1) and ${inversionistaEnLineaSql(lineas, 'inv.id_inversionista')}
        group by inv.id_inversion, e.v_descripcion, tasa.v_nombre
        order by inv.fec_inversion desc`,
       [socioId ?? null]

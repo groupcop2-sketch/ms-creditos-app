@@ -1,3 +1,4 @@
+import { ensureLineasNegocio, listLineasNegocio } from '../lineas-negocio/lineas-negocio.js';
 import { configurarAtributo, evaluarExpresion } from '../creditos/formulas-atributos.js';
 import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
@@ -199,6 +200,7 @@ async function getActiveStateId(client) {
     return result.rows[0]?.id_estado ?? null;
 }
 async function ensureProductoCalendarioColumns(client) {
+    await ensureLineasNegocio();
     await client.query(`
     alter table "Creditos"."TBL_PRODUCTOS_CREDITO"
       add column if not exists periodicidad varchar(20) null,
@@ -229,6 +231,8 @@ function mapProducto(row) {
         idTipoCredito: row.id_tipo_credito,
         tipoCredito: row.tipo_credito,
         idLibranzera: row.id_libranzera,
+        idLineaNegocio: row.id_linea_negocio,
+        lineaNegocio: row.linea_negocio,
         libranzera: row.libranzera,
         montoMinimo: row.monto_minimo ? Number(row.monto_minimo) : null,
         montoMaximo: row.monto_maximo ? Number(row.monto_maximo) : null,
@@ -273,13 +277,14 @@ function mapProducto(row) {
     };
 }
 const productoSelect = `
-  select p.*, tc.des_tipo_credito as tipo_credito, l.v_razon_social as libranzera, e.v_descripcion as estado,
+  select p.*, tc.des_tipo_credito as tipo_credito, l.v_razon_social as libranzera, ln.v_nombre as linea_negocio, e.v_descripcion as estado,
     (select count(*)::int from "Creditos"."TBL_PRODUCTO_CREDITO_ATRIBUTOS" a where a.id_producto_credito = p.id_producto_credito) as atributos,
     (select count(*)::int from "Creditos"."TBL_PRODUCTO_CREDITO_DOCUMENTOS" d where d.id_producto_credito = p.id_producto_credito) as documentos,
     (select count(*)::int from "Creditos"."TBL_PRODUCTO_CREDITO_ETAPAS" et where et.id_producto_credito = p.id_producto_credito) as etapas
   from "Creditos"."TBL_PRODUCTOS_CREDITO" p
   inner join "Creditos"."TBL_TIPOS_CREDITO" tc on tc.id_tipo_credito = p.id_tipo_credito
   left join "Creditos"."TBL_LIBRANZERAS" l on l.id_libranzera = p.id_libranzera
+  left join "Creditos"."TBL_LINEAS_NEGOCIO" ln on ln.id_linea_negocio = p.id_linea_negocio
   left join "Creditos"."TBL_ESTADOS" e on e.id_estado = p.id_estado
 `;
 export async function listProductosCreditoCatalogs() {
@@ -293,7 +298,7 @@ export async function listProductosCreditoCatalogs() {
             client.query('select id_etapa_credito as id, des_etapa as nombre from "Creditos"."TBL_ETAPAS_CREDITO" order by id_etapa_credito'),
             client.query('select id_libranzera as id, v_razon_social as nombre from "Creditos"."TBL_LIBRANZERAS" order by v_razon_social')
         ]);
-        return { tiposCredito: tiposCredito.rows, tiposAtributo: tiposAtributo.rows, tiposCalculo: tiposCalculo.rows.map(mapFormulaCatalog), documentos: documentos.rows, etapas: etapas.rows, libranzeras: libranzeras.rows };
+        return { tiposCredito: tiposCredito.rows, tiposAtributo: tiposAtributo.rows, tiposCalculo: tiposCalculo.rows.map(mapFormulaCatalog), documentos: documentos.rows, etapas: etapas.rows, libranzeras: libranzeras.rows, lineasNegocio: await listLineasNegocio() };
     });
 }
 export async function listProductosCredito() {
@@ -331,6 +336,8 @@ export async function updateProductoCredito(productoId, input) {
             nullableNumber(input.diaPagoOportuno) ?? 30, input.ajustarFinSemana ?? true, nullableNumber(input.moraDespuesVencimiento) ?? 0,
             nullableNumber(input.tasaMoraMensual) ?? 2, input.primeraCuotaMesSiguiente ?? true, nullableText(input.observacionCalendario), stateId, nullableNumber(input.porcentajeEndeudamientoMaximo) ?? 40, nullableNumber(input.antiguedadMinimaMeses) ?? 0, input.requiereEmpleadoActivo ?? true, input.bloqueaEmbargos ?? true
         ]);
+        if (input.idLineaNegocio)
+            await client.query('update "Creditos"."TBL_PRODUCTOS_CREDITO" set id_linea_negocio = $2 where id_producto_credito = $1', [productoId, input.idLineaNegocio]);
         const result = await client.query(`${productoSelect} where p.id_producto_credito = $1`, [productoId]);
         return mapProducto(result.rows[0]);
     });
@@ -378,9 +385,9 @@ export async function createProductoCreditoVersion(productoId) {
         periodicidad, dia_corte, dia_pago_oportuno, ajustar_fin_semana,
         mora_despues_vencimiento, tasa_mora_mensual, primera_cuota_mes_siguiente, observacion_calendario,
         id_estado, activo, version, id_producto_base, vigencia_desde,
-        porcentaje_endeudamiento_maximo, antiguedad_minima_meses, requiere_empleado_activo, bloquea_embargos
+        porcentaje_endeudamiento_maximo, antiguedad_minima_meses, requiere_empleado_activo, bloquea_embargos, id_linea_negocio
       )
-      select $2, nombre || ' v' || $3, descripcion, id_tipo_credito, tipo_tasa, id_libranzera, monto_minimo, monto_maximo,
+      select $2, nombre || ' v' || $3::int, descripcion, id_tipo_credito, tipo_tasa, id_libranzera, monto_minimo, monto_maximo,
         salario_minimo, salario_maximo, plazo_minimo, plazo_maximo, modelo_plazo,
         permite_credito_multiple, interes_ajustable, permite_refinanciacion, permite_retanqueo,
         requiere_codeudor, numero_codeudores, formato_credito, formato_requisitos,
@@ -388,7 +395,7 @@ export async function createProductoCreditoVersion(productoId) {
         periodicidad, dia_corte, dia_pago_oportuno, ajustar_fin_semana,
         mora_despues_vencimiento, tasa_mora_mensual, primera_cuota_mes_siguiente, observacion_calendario,
         id_estado, true, $3, $4, current_date,
-        porcentaje_endeudamiento_maximo, antiguedad_minima_meses, requiere_empleado_activo, bloquea_embargos
+        porcentaje_endeudamiento_maximo, antiguedad_minima_meses, requiere_empleado_activo, bloquea_embargos, id_linea_negocio
       from "Creditos"."TBL_PRODUCTOS_CREDITO" where id_producto_credito = $1
       returning id_producto_credito`, [productoId, consecutivo, version, baseId]);
         const newId = created.rows[0].id_producto_credito;
@@ -458,6 +465,8 @@ export async function createProductoCredito(input) {
             nullableText(input.observacionCalendario),
             stateId
         ]);
+        if (input.idLineaNegocio)
+            await client.query('update "Creditos"."TBL_PRODUCTOS_CREDITO" set id_linea_negocio = $2 where id_producto_credito = $1', [created.rows[0].id_producto_credito, input.idLineaNegocio]);
         const result = await client.query(`${productoSelect} where p.id_producto_credito = $1`, [created.rows[0].id_producto_credito]);
         return mapProducto(result.rows[0]);
     });

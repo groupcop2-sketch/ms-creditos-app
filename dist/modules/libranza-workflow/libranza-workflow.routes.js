@@ -1,3 +1,4 @@
+import { protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
 import { z } from 'zod';
 import { libranzaWorkflowService, WORKFLOW_PASOS_DEF } from './libranza-workflow.service.js';
 import { SecurityError } from '../security/security.service.js';
@@ -27,6 +28,7 @@ const paso8y9Schema = z.object({
     fechaRecaudo: z.string().optional()
 });
 export async function libranzaWorkflowRoutes(app) {
+    protegerPorLinea(app, {});
     // 1. Arquitectura y definición del flujo de 10 pasos
     app.get('/arquitectura', {
         schema: {
