@@ -506,7 +506,7 @@ export async function creditosRoutes(app: FastifyInstance) {
   app.post('/:id/visacion/aprobacion-empresa', { preHandler: [app.authenticate, requirePermission('creditos:create'), requirePermisoEtapa('creditos:etapa-visacion')] }, async (request) => {
     const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
     const body = z.object({
-      fechaAprobacion: z.string().regex(/^d{4}-d{2}-d{2}$/),
+      fechaAprobacion: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       aprobadoPor: z.string().trim().min(3).max(200),
       cargo: z.string().trim().max(120).nullish(),
       observacion: z.string().trim().max(1000).nullish(),
