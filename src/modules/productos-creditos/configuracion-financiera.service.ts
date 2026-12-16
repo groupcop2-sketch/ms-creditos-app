@@ -151,7 +151,7 @@ export interface TasaReferenciaRow {
 }
 
 export interface CreateTasaInput {
-  tipoTasa?: string; // 'USURA' | 'DTF' | 'MORA'
+  tipoTasa?: string; // 'USURA' | 'IBC' | 'DTF' | 'MORA'
   mes: string;
   ano: number;
   base?: number; // 365 | 360
@@ -457,43 +457,33 @@ export async function sincronizarTasasDesdeDatosGovCo(urlOrDataset?: string) {
 
     // For TIBC consumption & ordinary, Usury = 1.5 * IBC
     const isIbc = !!item.interes_bancario_corriente;
+    const modalidad = item.modalidad || 'CONSUMO Y ORDINARIO';
+    // pare-7x5i trae varias modalidades por mes y comparten la llave (tipo, mes, año, base): solo se usa Consumo y Ordinario.
+    if (isIbc && modalidad.toUpperCase() !== 'CONSUMO Y ORDINARIO') continue;
     const usuraEa = isIbc ? Number((numericRate * 1.5).toFixed(2)) : numericRate;
 
-    const resolucion = item.resolucion || null;
-    const modalidad = item.modalidad || 'CONSUMO Y ORDINARIO';
-
-    // Insert both base 365 and base 360
-    await createOrUpdateTasa({
-      tipoTasa: 'USURA',
-      mes,
-      ano,
-      base: 365,
-      tasaEa: usuraEa,
-      resolucion,
-      modalidad,
-      fuente: 'DATOS.GOV.CO (SFC)',
-      fecVigenciaDesde: item.vigencia_desde ? item.vigencia_desde.split('T')[0] : null,
-      fecVigenciaHasta: item.vigencia_hasta ? item.vigencia_hasta.split('T')[0] : null
-    });
-
-    await createOrUpdateTasa({
-      tipoTasa: 'USURA',
-      mes,
-      ano,
-      base: 360,
-      tasaEa: usuraEa,
-      resolucion,
-      modalidad,
-      fuente: 'DATOS.GOV.CO (SFC)',
-      fecVigenciaDesde: item.vigencia_desde ? item.vigencia_desde.split('T')[0] : null,
-      fecVigenciaHasta: item.vigencia_hasta ? item.vigencia_hasta.split('T')[0] : null
-    });
-
-    sincronizados += 2;
+    const tasasPorTipo: Array<[string, number]> = isIbc ? [['IBC', numericRate], ['USURA', usuraEa]] : [['USURA', usuraEa]];
+    for (const [tipoTasa, tasaEa] of tasasPorTipo) {
+      for (const base of [365, 360]) {
+        await createOrUpdateTasa({
+          tipoTasa,
+          mes,
+          ano,
+          base,
+          tasaEa,
+          resolucion: item.resolucion || null,
+          modalidad,
+          fuente: 'DATOS.GOV.CO (SFC)',
+          fecVigenciaDesde: item.vigencia_desde ? item.vigencia_desde.split('T')[0] : null,
+          fecVigenciaHasta: item.vigencia_hasta ? item.vigencia_hasta.split('T')[0] : null
+        });
+        sincronizados += 1;
+      }
+    }
   }
 
   return {
-    mensaje: `Sincronización completada exitosamente. Se actualizaron ${sincronizados} registros de tasas.`,
+    mensaje: `Sincronización completada exitosamente. Se actualizaron ${sincronizados} registros de tasas (IBC y usura).`,
     tasasActualizadas: sincronizados,
     registros: await listTasas('USURA')
   };
