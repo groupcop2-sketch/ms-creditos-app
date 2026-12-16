@@ -1,5 +1,6 @@
 import { SecurityError } from '../security/security.service.js';
-import { lineasDeRequest, protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
+import { lineasDeRequest, lineasEfectivas, protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
+import { getReporteCreditos } from './reporte-creditos.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { JwtUserPayload } from '../../types/auth.js';
@@ -194,6 +195,19 @@ export async function creditosRoutes(app: FastifyInstance) {
   app.get('/catalogos', { preHandler: [app.authenticate] }, async () => listCreditosCatalogs());
 
   app.get('/', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => listCreditos(await lineasDeRequest(request)));
+
+  app.get('/reporte', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
+    const filtros = z.object({
+      fechaInicio: z.string().date().optional(),
+      fechaFin: z.string().date().optional(),
+      estado: z.string().trim().max(40).optional(),
+      idEmpresa: z.coerce.number().int().positive().optional(),
+      idProducto: z.coerce.number().int().positive().optional(),
+      idLineaNegocio: z.coerce.number().int().positive().optional(),
+      q: z.string().trim().max(120).optional()
+    }).parse(request.query);
+    return getReporteCreditos(filtros, lineasEfectivas(await lineasDeRequest(request), filtros.idLineaNegocio));
+  });
 
   app.get('/fondeo/opciones', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
     const query = z.object({ creditoId: z.coerce.number().int().positive().optional() }).parse(request.query);

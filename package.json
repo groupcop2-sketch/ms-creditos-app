@@ -14,7 +14,8 @@
     "test:parametros": "node --import tsx --test scripts/test-parametros-financieros.mjs",
     "test:certificados": "node --import tsx --test scripts/test-certificados.mjs",
     "test:propuestas": "node --import tsx --test scripts/test-propuesta-condiciones.mjs",
-    "test:traslados": "tsx --env-file=.env scripts/test-traslados.mts"
+    "test:traslados": "tsx --env-file=.env scripts/test-traslados.mts",
+    "test:reporte": "node --import tsx --test scripts/test-reporte-creditos.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1146.0",
