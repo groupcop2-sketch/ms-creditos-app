@@ -80,8 +80,30 @@ function mapFila(r: Fila) {
     montoSolicitado: Number(r.monto_solicitado), plazo: r.plazo, tasa: n(r.tasa), tipoTasa: r.tipo_tasa, cuota: n(r.cuota),
     montoAprobado: n(r.monto_aprobado), valorCredito: n(r.valor_credito), desembolsado: Number(r.desembolsado), fechaDesembolso: r.fecha_desembolso,
     recaudado: Number(r.recaudado), saldoPendiente: Number(r.saldo_pendiente), saldoVencido: Number(r.saldo_vencido),
-    cuotasTotal: r.cuotas_total, cuotasPagadas: r.cuotas_pagadas, diasMora: r.dias_mora
+    cuotasTotal: r.cuotas_total, cuotasPagadas: r.cuotas_pagadas, diasMora: r.dias_mora,
+    ...pendienteCapitalInteres(n(r.valor_credito), r.plazo, n(r.tasa), r.cuotas_pagadas, Number(r.saldo_pendiente))
   };
+}
+
+const redondear = (v: number) => Math.round(v * 100) / 100;
+
+/**
+ * Splits the pending balance into capital and interest with the French (fixed-installment) schedule:
+ * capital of installments (pagadas + 1)..plazo, capped at the balance; interest is the rest. tasaPct is monthly % (2 = 2 %).
+ */
+export function pendienteCapitalInteres(valor: number | null, plazo: number, tasaPct: number | null, pagadas: number, saldo: number) {
+  if (!valor || !plazo || plazo <= 0) return { pendienteCapital: null, pendienteInteres: null };
+  const tasa = (tasaPct ?? 0) / 100;
+  const cuota = tasa ? (valor * tasa) / (1 - (1 + tasa) ** -plazo) : valor / plazo;
+  let restante = valor;
+  let capital = 0;
+  for (let i = 1; i <= plazo; i++) {
+    const abono = cuota - restante * tasa;
+    restante -= abono;
+    if (i > pagadas) capital += abono;
+  }
+  const pendienteCapital = redondear(Math.min(capital, saldo));
+  return { pendienteCapital, pendienteInteres: redondear(saldo - pendienteCapital) };
 }
 
 type Credito = ReturnType<typeof mapFila>;
