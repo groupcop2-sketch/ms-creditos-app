@@ -190,7 +190,8 @@ export async function creditosRoutes(app: FastifyInstance) {
     '': 'credito', liquidaciones: 'liquidacion', desembolsos: 'desembolso', pagos: 'pago', etapas: 'etapa', documentos: 'documento',
     'aprobaciones-empresa': 'aprobacionEmpresa', visaciones: 'visacion', 'documentos-adicionales': 'documentoAdicional', 'soportes-cliente': 'soporteCliente'
   });
-  ensurePermisosEtapa().catch((err) => app.log.error(err, 'No se pudieron crear los permisos por etapa'));
+  // await: Vercel congela la función tras responder; una transacción a medias deja la conexión del pooler tomada.
+  await ensurePermisosEtapa().catch((err) => app.log.error(err, 'No se pudieron crear los permisos por etapa'));
 
   app.get('/catalogos', { preHandler: [app.authenticate] }, async () => listCreditosCatalogs());
 
