@@ -8,6 +8,7 @@ export type ReporteCreditosFiltros = {
   estado?: string;
   idEmpresa?: number;
   idProducto?: number;
+  clientes?: string[];
   q?: string;
 };
 
@@ -26,7 +27,7 @@ const n = (v: string | null) => (v === null ? null : Number(v));
 /** One row per credit with everything relevant: state, amounts, payroll company, credit line, collection and arrears. */
 export async function getReporteCreditos(f: ReporteCreditosFiltros, lineas: number[] | null) {
   const params = [f.fechaInicio || null, f.fechaFin || null, f.estado?.trim().toUpperCase() || null, f.idEmpresa || null, f.idProducto || null,
-    f.q?.trim() ? `%${f.q.trim()}%` : null];
+    f.q?.trim() ? `%${f.q.trim()}%` : null, f.clientes?.length ? f.clientes : null];
   const filas = await pool.query<Fila>(
     `select c.id_credito, c.consecutivo, coalesce(c.v_estado_solicitud, 'SOLICITADO') as estado, c.fec_radicacion::date::text as fec_radicacion,
        c.v_identificacion_cliente as identificacion, c.v_nombre_cliente as cliente, c.v_correo_cliente as correo, c.v_telefono_cliente as telefono,
@@ -60,6 +61,7 @@ export async function getReporteCreditos(f: ReporteCreditosFiltros, lineas: numb
        and ($4::int is null or c.id_empresa = $4::int)
        and ($5::int is null or c.id_producto_credito = $5::int)
        and ($6::varchar is null or c.consecutivo ilike $6 or c.v_nombre_cliente ilike $6 or c.v_identificacion_cliente ilike $6)
+       and ($7::varchar[] is null or c.v_identificacion_cliente = any($7::varchar[]))
        and ${enLineaSql(lineas, 'c.id_credito')}
      order by c.fec_radicacion desc, c.id_credito desc`,
     params

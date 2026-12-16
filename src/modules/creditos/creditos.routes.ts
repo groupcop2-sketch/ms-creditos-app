@@ -204,6 +204,8 @@ export async function creditosRoutes(app: FastifyInstance) {
       idEmpresa: z.coerce.number().int().positive().optional(),
       idProducto: z.coerce.number().int().positive().optional(),
       idLineaNegocio: z.coerce.number().int().positive().optional(),
+      // Cédulas separadas por coma; vacío = todos los clientes.
+      clientes: z.string().max(4000).optional().transform((v) => v?.split(',').map((x) => x.trim()).filter(Boolean)),
       q: z.string().trim().max(120).optional()
     }).parse(request.query);
     return getReporteCreditos(filtros, lineasEfectivas(await lineasDeRequest(request), filtros.idLineaNegocio));
