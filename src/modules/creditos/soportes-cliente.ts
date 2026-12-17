@@ -202,6 +202,25 @@ export async function countSoportesClientePendientes(client: ClientLike, credito
   return soportes.rows.filter((item) => item.estado !== 'APROBADO').length + calcularFaltantes(compras.rows, soportes.rows).length;
 }
 
+/**
+ * A document validation stage approved with no client files (migrated credits) may be reopened to validate it again,
+ * as long as the money has not left. Throws when it may not.
+ */
+export async function assertPuedeReabrirValidacion(client: ClientLike, creditoId: number) {
+  await ensureSoportesClienteTables(client);
+  const result = await client.query<{ soportes: number; desembolsado: boolean }>(
+    `select (select count(*)::int from "Creditos"."TBL_CREDITO_SOPORTES_CLIENTE" s where s.id_credito = c.id_credito) as soportes,
+       c.v_estado_solicitud in ('DESEMBOLSADO', 'PAGADO')
+         or exists (select 1 from "Creditos"."TBL_CREDITO_DESEMBOLSOS" d where d.id_credito = c.id_credito and d.estado_desembolso <> 'ANULADO') as desembolsado
+     from "Creditos"."TBL_CREDITOS" c where c.id_credito = $1`,
+    [creditoId]
+  );
+  const row = result.rows[0];
+  if (!row) throw new SecurityError('Credito no encontrado', 404);
+  if (row.desembolsado) throw new SecurityError('El credito ya fue desembolsado: no se puede validar nuevamente la documentacion', 409);
+  if (row.soportes > 0) throw new SecurityError('La validacion documental ya tiene documentos del cliente: no se puede reabrir', 409);
+}
+
 /** Client upload (portal): fills a missing slot or replaces a pending/rejected file; approved files are locked. */
 export async function subirSoporteCliente(
   creditoId: number,

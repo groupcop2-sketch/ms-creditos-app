@@ -1,6 +1,6 @@
 import { calcularProducto, type AtributoCalculo } from './calculo-producto.js';
 import { ensureCreditoEstudiosTable, hasEstudioCredito } from './estudio-credito.js';
-import { assertEtapaAbierta, countSoportesClientePendientes, esEtapaEstudio } from './soportes-cliente.js';
+import { assertEtapaAbierta, assertPuedeReabrirValidacion, countSoportesClientePendientes, esEtapaEstudio } from './soportes-cliente.js';
 import { ensureEgresosSchema, formatNumeroEgreso } from './egresos.js';
 import { condicionLinea, ensureLineasNegocio, inversionistaEnLineaSql } from '../lineas-negocio/lineas-negocio.js';
 import { notificarEtapaAprobadaCliente, notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
@@ -2299,7 +2299,11 @@ export async function updateCreditoEtapa(etapaId: number, input: UpdateCreditoEt
       if (input.permisos) assertPermisoEtapa(input.permisos, etapa.etapa);
       const previousState = etapa.estado_etapa;
       const nextState = input.estado;
-      if (previousState === 'APROBADA' || previousState === 'RECHAZADA') {
+      // Only exception to closed stages: an approved document validation without client files (migrated credits) can be reopened.
+      const reabreValidacion = previousState === 'APROBADA' && nextState === 'EN_PROCESO' && isClientDocsStage(etapa.etapa);
+      if (reabreValidacion) {
+        await assertPuedeReabrirValidacion(client, etapa.id_credito);
+      } else if (previousState === 'APROBADA' || previousState === 'RECHAZADA') {
         throw new SecurityError(`La etapa ${etapa.etapa} ya esta ${previousState.toLowerCase()} y no se puede modificar`, 409);
       }
       const finishDate = ['APROBADA', 'DEVUELTA', 'RECHAZADA'].includes(nextState) ? 'now()' : 'null';
@@ -2418,28 +2422,30 @@ export async function updateCreditoEtapa(etapaId: number, input: UpdateCreditoEt
         `ETAPA_${nextState}`,
         previousState,
         nextState,
-        input.observacion?.trim() || null,
+        input.observacion?.trim() || (reabreValidacion ? 'Etapa reabierta para validar nuevamente la documentacion (credito sin documentos cargados)' : null),
         input.usuarioId
       );
 
       if (nextState === 'APROBADA') {
-        const nextEtapa = await client.query<{ id_credito_etapa: number }>(
-          `select id_credito_etapa
+        // The following stage starts only if it is still pending: after a reopened validation it may already be in progress or approved.
+        const nextEtapa = await client.query<{ id_credito_etapa: number; estado_etapa: string }>(
+          `select id_credito_etapa, estado_etapa
            from "Creditos"."TBL_CREDITO_ETAPAS"
-           where id_credito = $1 and orden > $2 and estado_etapa = 'PENDIENTE'
+           where id_credito = $1 and orden > $2
            order by orden
            limit 1`,
           [etapa.id_credito, etapa.orden]
         );
-        if (nextEtapa.rowCount) {
+        const siguiente = nextEtapa.rows[0];
+        if (siguiente?.estado_etapa === 'PENDIENTE') {
           await client.query(
             `update "Creditos"."TBL_CREDITO_ETAPAS"
              set estado_etapa = 'EN_PROCESO', fec_inicio = coalesce(fec_inicio, now()), fec_actualizacion = now()
              where id_credito_etapa = $1`,
-            [nextEtapa.rows[0].id_credito_etapa]
+            [siguiente.id_credito_etapa]
           );
-          await addCreditoHistory(client, etapa.id_credito, nextEtapa.rows[0].id_credito_etapa, 'ETAPA_INICIADA', 'PENDIENTE', 'EN_PROCESO', 'Etapa iniciada automaticamente', input.usuarioId);
-        } else {
+          await addCreditoHistory(client, etapa.id_credito, siguiente.id_credito_etapa, 'ETAPA_INICIADA', 'PENDIENTE', 'EN_PROCESO', 'Etapa iniciada automaticamente', input.usuarioId);
+        } else if (!siguiente) {
           await client.query(
             `update "Creditos"."TBL_CREDITOS"
              set v_estado_solicitud = 'APROBADO', fec_actualizacion = now()
