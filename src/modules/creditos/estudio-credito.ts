@@ -1,7 +1,6 @@
 import type { ClientLike } from '../../lib/db.js';
 import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
-import { assertEtapaAbierta, esEtapaEstudio } from './soportes-cliente.js';
 
 export type TipoEstudio = 'LIBRANZA' | 'LIBRE_INVERSION';
 
@@ -135,12 +134,16 @@ export async function registrarEstudioCredito(
   input: { tipo: TipoEstudio; variables: VariablesEstudio; porcentaje?: number; observacion?: string | null; usuarioId?: number | null }
 ) {
   await ensureCreditoEstudiosTable();
-  const credito = await pool.query<{ val_cuota_estimada: string | null }>(
-    'select val_cuota_estimada from "Creditos"."TBL_CREDITOS" where id_credito = $1',
+  const credito = await pool.query<{ val_cuota_estimada: string | null; desembolsado: boolean }>(
+    `select c.val_cuota_estimada,
+       c.v_estado_solicitud in ('DESEMBOLSADO', 'PAGADO')
+         or exists (select 1 from "Creditos"."TBL_CREDITO_DESEMBOLSOS" d where d.id_credito = c.id_credito and d.estado_desembolso <> 'ANULADO') as desembolsado
+     from "Creditos"."TBL_CREDITOS" c where c.id_credito = $1`,
     [creditoId]
   );
   if (!credito.rowCount) throw new SecurityError('Credito no encontrado', 404);
-  await assertEtapaAbierta(creditoId, esEtapaEstudio, 'registrar otro estudio');
+  // The study can be redone at any stage until the money leaves (incl. migrated credits whose study stage was closed without one).
+  if (credito.rows[0].desembolsado) throw new SecurityError('El credito ya fue desembolsado: no se puede registrar otro estudio', 409);
 
   const porcentaje = input.porcentaje ?? PORCENTAJE_ESTUDIO_DEFECTO;
   // Recalculated here: the server never trusts totals sent by the browser.
