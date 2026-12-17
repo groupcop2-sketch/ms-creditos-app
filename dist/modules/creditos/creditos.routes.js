@@ -417,7 +417,12 @@ export async function creditosRoutes(app) {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         const body = z.object({
             para: z.string().trim().email(),
-            copia: z.string().trim().email().nullish().or(z.literal('')),
+            // Several CC addresses separated by "," or ";"; stored and sent as "a@x.com, b@y.com".
+            copia: z.string().nullish()
+                .transform((v) => (v ?? '').split(/[,;]/).map((s) => s.trim()).filter(Boolean))
+                .refine((list) => list.every((e) => z.string().email().safeParse(e).success), 'Uno de los correos de copia no es válido')
+                .transform((list) => list.join(', ') || null)
+                .refine((v) => !v || v.length <= 320, 'Demasiados correos en copia (máximo 320 caracteres)'),
             mensaje: z.string().max(2000).nullish(),
             extras: extrasVisacionSchema
         }).parse(request.body);
