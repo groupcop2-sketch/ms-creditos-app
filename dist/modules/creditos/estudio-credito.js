@@ -1,6 +1,5 @@
 import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
-import { assertEtapaAbierta, esEtapaEstudio } from './soportes-cliente.js';
 export const PORCENTAJE_ESTUDIO_DEFECTO = 70;
 const round2 = (value) => Math.round(value * 100) / 100;
 const num = (value) => (Number.isFinite(value) ? Number(value) : 0);
@@ -85,10 +84,15 @@ export async function listCreditoEstudios(creditoId) {
 }
 export async function registrarEstudioCredito(creditoId, input) {
     await ensureCreditoEstudiosTable();
-    const credito = await pool.query('select val_cuota_estimada from "Creditos"."TBL_CREDITOS" where id_credito = $1', [creditoId]);
+    const credito = await pool.query(`select c.val_cuota_estimada,
+       c.v_estado_solicitud in ('DESEMBOLSADO', 'PAGADO')
+         or exists (select 1 from "Creditos"."TBL_CREDITO_DESEMBOLSOS" d where d.id_credito = c.id_credito and d.estado_desembolso <> 'ANULADO') as desembolsado
+     from "Creditos"."TBL_CREDITOS" c where c.id_credito = $1`, [creditoId]);
     if (!credito.rowCount)
         throw new SecurityError('Credito no encontrado', 404);
-    await assertEtapaAbierta(creditoId, esEtapaEstudio, 'registrar otro estudio');
+    // The study can be redone at any stage until the money leaves (incl. migrated credits whose study stage was closed without one).
+    if (credito.rows[0].desembolsado)
+        throw new SecurityError('El credito ya fue desembolsado: no se puede registrar otro estudio', 409);
     const porcentaje = input.porcentaje ?? PORCENTAJE_ESTUDIO_DEFECTO;
     // Recalculated here: the server never trusts totals sent by the browser.
     const resultado = calcularEstudio(input.tipo, input.variables, porcentaje);

@@ -1,5 +1,6 @@
 import { SecurityError } from '../security/security.service.js';
-import { lineasDeRequest, protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
+import { lineasDeRequest, lineasEfectivas, protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
+import { getReporteCreditos } from './reporte-creditos.js';
 import { z } from 'zod';
 import { listCreditoEstudios, registrarEstudioCredito } from './estudio-credito.js';
 import { getSoporteClienteArchivo, listSoportesCliente, revisarSoporteCliente } from './soportes-cliente.js';
@@ -134,9 +135,24 @@ export async function creditosRoutes(app) {
         '': 'credito', liquidaciones: 'liquidacion', desembolsos: 'desembolso', pagos: 'pago', etapas: 'etapa', documentos: 'documento',
         'aprobaciones-empresa': 'aprobacionEmpresa', visaciones: 'visacion', 'documentos-adicionales': 'documentoAdicional', 'soportes-cliente': 'soporteCliente'
     });
-    ensurePermisosEtapa().catch((err) => app.log.error(err, 'No se pudieron crear los permisos por etapa'));
+    // await: Vercel congela la función tras responder; una transacción a medias deja la conexión del pooler tomada.
+    await ensurePermisosEtapa().catch((err) => app.log.error(err, 'No se pudieron crear los permisos por etapa'));
     app.get('/catalogos', { preHandler: [app.authenticate] }, async () => listCreditosCatalogs());
     app.get('/', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => listCreditos(await lineasDeRequest(request)));
+    app.get('/reporte', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
+        const filtros = z.object({
+            fechaInicio: z.string().date().optional(),
+            fechaFin: z.string().date().optional(),
+            estado: z.string().trim().max(40).optional(),
+            idEmpresa: z.coerce.number().int().positive().optional(),
+            idProducto: z.coerce.number().int().positive().optional(),
+            idLineaNegocio: z.coerce.number().int().positive().optional(),
+            // Cédulas separadas por coma; vacío = todos los clientes.
+            clientes: z.string().max(4000).optional().transform((v) => v?.split(',').map((x) => x.trim()).filter(Boolean)),
+            q: z.string().trim().max(120).optional()
+        }).parse(request.query);
+        return getReporteCreditos(filtros, lineasEfectivas(await lineasDeRequest(request), filtros.idLineaNegocio));
+    });
     app.get('/fondeo/opciones', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
         const query = z.object({ creditoId: z.coerce.number().int().positive().optional() }).parse(request.query);
         return listOpcionesFondeo(await lineasDeRequest(request), query.creditoId);
@@ -411,7 +427,7 @@ export async function creditosRoutes(app) {
     app.post('/:id/visacion/aprobacion-empresa', { preHandler: [app.authenticate, requirePermission('creditos:create'), requirePermisoEtapa('creditos:etapa-visacion')] }, async (request) => {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         const body = z.object({
-            fechaAprobacion: z.string().regex(/^d{4}-d{2}-d{2}$/),
+            fechaAprobacion: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
             aprobadoPor: z.string().trim().min(3).max(200),
             cargo: z.string().trim().max(120).nullish(),
             observacion: z.string().trim().max(1000).nullish(),

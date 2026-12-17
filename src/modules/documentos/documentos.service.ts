@@ -343,15 +343,17 @@ export async function createTextPdf(title: string, content: string) {
       y = height - margin;
       continue;
     }
-    const lines = wrapText(paragraph, 92);
-    for (const line of lines.length ? lines : ['']) {
+    const lines = wrapByWidth(paragraph, font, fontSize, width - margin * 2);
+    lines.forEach((line, index) => {
       if (y < margin) {
         page = pdf.addPage([width, height]);
         y = height - margin;
       }
-      page.drawText(line, { x: margin, y, size: fontSize, font, color: rgb(0.1, 0.12, 0.15) });
+      // Justify every wrapped line except the paragraph's last one, like a formal letter.
+      if (index < lines.length - 1 && line.includes(' ')) drawJustifiedLine(page, line, margin, y, width - margin * 2, font, fontSize);
+      else page.drawText(line, { x: margin, y, size: fontSize, font, color: rgb(0.1, 0.12, 0.15) });
       y -= lineHeight;
-    }
+    });
     y -= 5;
   }
   return pdf.save();
@@ -476,21 +478,6 @@ function drawJustifiedLine(
   }
 }
 
-function wrapText(value: string, max: number) {
-  const words = value.split(/\s+/).filter(Boolean);
-  const lines: string[] = [];
-  let line = '';
-  for (const word of words) {
-    if (`${line} ${word}`.trim().length > max && line) {
-      lines.push(line);
-      line = word;
-    } else {
-      line = `${line} ${word}`.trim();
-    }
-  }
-  if (line) lines.push(line);
-  return lines;
-}
 
 function htmlToPdfText(value: string) {
   if (!/<[a-z][\s\S]*>/i.test(value)) return value;

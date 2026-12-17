@@ -281,15 +281,19 @@ export async function createTextPdf(title, content) {
             y = height - margin;
             continue;
         }
-        const lines = wrapText(paragraph, 92);
-        for (const line of lines.length ? lines : ['']) {
+        const lines = wrapByWidth(paragraph, font, fontSize, width - margin * 2);
+        lines.forEach((line, index) => {
             if (y < margin) {
                 page = pdf.addPage([width, height]);
                 y = height - margin;
             }
-            page.drawText(line, { x: margin, y, size: fontSize, font, color: rgb(0.1, 0.12, 0.15) });
+            // Justify every wrapped line except the paragraph's last one, like a formal letter.
+            if (index < lines.length - 1 && line.includes(' '))
+                drawJustifiedLine(page, line, margin, y, width - margin * 2, font, fontSize);
+            else
+                page.drawText(line, { x: margin, y, size: fontSize, font, color: rgb(0.1, 0.12, 0.15) });
             y -= lineHeight;
-        }
+        });
         y -= 5;
     }
     return pdf.save();
@@ -402,23 +406,6 @@ function drawJustifiedLine(page, line, x, y, width, font, size) {
         page.drawText(word, { x: cursor, y, size, font, color: rgb(0.08, 0.1, 0.13) });
         cursor += font.widthOfTextAtSize(word, size) + spacing;
     }
-}
-function wrapText(value, max) {
-    const words = value.split(/\s+/).filter(Boolean);
-    const lines = [];
-    let line = '';
-    for (const word of words) {
-        if (`${line} ${word}`.trim().length > max && line) {
-            lines.push(line);
-            line = word;
-        }
-        else {
-            line = `${line} ${word}`.trim();
-        }
-    }
-    if (line)
-        lines.push(line);
-    return lines;
 }
 function htmlToPdfText(value) {
     if (!/<[a-z][\s\S]*>/i.test(value))

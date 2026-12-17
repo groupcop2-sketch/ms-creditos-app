@@ -31,7 +31,7 @@ const usuarioId = (request) => {
     return sub ? Number(sub) : null;
 };
 export async function plataformaRoutes(app) {
-    ensurePlataforma().catch((err) => app.log.error(err, 'No se pudo preparar la configuracion de plataforma'));
+    await ensurePlataforma().catch((err) => app.log.error(err, 'No se pudo preparar la configuracion de plataforma'));
     // Public: login screens and the client portal read the brand before anyone signs in.
     app.get('/branding', async () => getBranding());
     app.get('/logo', async (_request, reply) => {
