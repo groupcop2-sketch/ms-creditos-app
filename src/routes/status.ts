@@ -1,20 +1,14 @@
 import type { FastifyInstance } from 'fastify';
-import { supabase } from '../lib/supabase.js';
+import { pool } from '../lib/db.js';
 
 export async function statusRoutes(app: FastifyInstance) {
   app.get('/status', async () => {
-    // Especificamos el esquema 'Creditos' y la tabla 'TBL_USUARIOS'
-    const { data, error } = await supabase.schema('Creditos').from('TBL_USUARIOS').select('*');
+    const ok = await pool.query('select 1').then(() => true, () => false);
 
     return {
-      status: error ? 'degraded' : 'ok',
+      status: ok ? 'ok' : 'degraded',
       database: 'supabase',
-      timestamp: new Date().toISOString(),
-      supabase: {
-        connected: !error,
-        error: error?.message ?? null
-      },
-      usuarios: data ?? []
+      timestamp: new Date().toISOString()
     };
   });
 }
