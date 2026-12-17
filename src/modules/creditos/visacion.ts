@@ -54,8 +54,6 @@ export function construirCartaVisacion(datos: DatosVisacion, extras: ExtrasVisac
     '',
     `•  Nombre completo del trabajador: ${dato(datos.trabajador, '[Nombre]')}`,
     `•  Cédula de Ciudadanía: ${dato(datos.cedula, '[Cédula]')}`,
-    `•  Cargo que desempeña: ${dato(datos.cargo, '[Cargo]')}`,
-    `•  Tipo de contrato: ${dato(datos.tipoContrato, '[Tipo de contrato]')}`,
     `•  Valor total del préstamo: ${money(datos.monto)}`,
     `•  Valor de la cuota mensual: ${money(datos.cuota)}`,
     `•  Plazo en meses: ${datos.plazo}`,
@@ -151,8 +149,6 @@ export async function getDatosVisacion(creditoId: number) {
   const faltantes = [
     !datos.empresa && 'empresa del trabajador',
     !datos.nit && 'NIT de la empresa',
-    !datos.cargo && 'cargo del trabajador',
-    !datos.tipoContrato && 'tipo de contrato',
     !datos.correoEmpresa && 'correo de la empresa'
   ].filter(Boolean) as string[];
   return {
