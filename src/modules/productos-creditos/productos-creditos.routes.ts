@@ -172,7 +172,7 @@ const tblAtributoSchema = z.object({
   activo: z.boolean().nullable().optional()
 });
 
-function requirePermission(permission: string) {
+export function requirePermission(permission: string) {
   return async (request: FastifyRequest, reply: FastifyReply) => {
     const user = request.user as JwtUserPayload | undefined;
     if (!user?.permissions?.includes(permission)) {

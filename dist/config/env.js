@@ -44,6 +44,8 @@ const envSchema = z.object({
     DATABASE_URL: z.string().optional(),
     APP_PUBLIC_URL: z.string().default('http://localhost:5173'),
     PORTAL_PUBLIC_URL: z.string().optional(),
+    /** Vercel sends it as the bearer token when it runs the scheduled jobs. */
+    CRON_SECRET: z.string().optional(),
     /** Comma-separated usernames that get the SUPER ADMIN role (the software vendor). */
     SUPERADMIN_USUARIOS: z.string().optional(),
     SMTP_HOST: z.string().optional(),

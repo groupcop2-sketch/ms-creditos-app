@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { env } from '../../config/env.js';
+import { requirePermission } from './productos-creditos.routes.js';
 import { listBancos, createBanco, updateBanco, deleteBanco, listTasas, createOrUpdateTasa, deleteTasa, validarEndpointDatosGovCo, sincronizarTasasDesdeDatosGovCo, listPlazos, createPlazo, updatePlazo, deletePlazo, listFormatosCredito, getFormatoCredito, createFormatoCredito, updateFormatoCredito, deleteFormatoCredito, CAMPOS_FORMATO_CREDITO_CATALOG, listFianzas, getFianza, createFianza, updateFianza, deleteFianza } from './configuracion-financiera.service.js';
 const bancoSchema = z.object({
     nombre: z.string().min(1, 'El nombre es requerido'),
@@ -30,6 +32,8 @@ const formatoSchema = z.object({
     activo: z.boolean().optional().default(true)
 });
 export async function configuracionFinancieraRoutes(app) {
+    // Rates set the interest of the products: writing them needs a session with permission.
+    const puedeEditarTasas = { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] };
     // ==========================================
     // BANCOS
     // ==========================================
@@ -62,25 +66,34 @@ export async function configuracionFinancieraRoutes(app) {
         const list = await listTasas(tipo, ano);
         return reply.send(list);
     });
-    app.post('/tasas', async (request, reply) => {
+    app.post('/tasas', puedeEditarTasas, async (request, reply) => {
         const parsed = tasaSchema.parse(request.body);
         const saved = await createOrUpdateTasa(parsed);
         return reply.code(201).send(saved);
     });
-    app.delete('/tasas/:id', async (request, reply) => {
+    app.delete('/tasas/:id', puedeEditarTasas, async (request, reply) => {
         const id = parseInt(request.params.id, 10);
         await deleteTasa(id);
         return reply.code(204).send();
     });
-    app.post('/tasas/validar-endpoint', async (request, reply) => {
+    app.post('/tasas/validar-endpoint', puedeEditarTasas, async (request, reply) => {
         const body = request.body || {};
         const res = await validarEndpointDatosGovCo(body.url);
         return reply.send(res);
     });
-    app.post('/tasas/sincronizar', async (request, reply) => {
+    app.post('/tasas/sincronizar', puedeEditarTasas, async (request, reply) => {
         const body = request.body || {};
         const res = await sincronizarTasasDesdeDatosGovCo(body.url);
         return reply.send(res);
+    });
+    // Monthly job: Vercel calls it (vercel.json > crons) and sends CRON_SECRET as the bearer token.
+    app.get('/tasas/actualizacion-mensual', async (request, reply) => {
+        if (!env.CRON_SECRET || request.headers.authorization !== `Bearer ${env.CRON_SECRET}`) {
+            return reply.code(401).send({ message: 'No autorizado' });
+        }
+        const { mensaje, interesCorriente } = await sincronizarTasasDesdeDatosGovCo();
+        request.log.info({ interesCorriente }, mensaje);
+        return reply.send({ mensaje, interesCorriente });
     });
     // ==========================================
     // PLAZOS DE PAGO (POR DÍAS Y POR MESES)

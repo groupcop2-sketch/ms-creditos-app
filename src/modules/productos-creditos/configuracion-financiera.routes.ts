@@ -1,5 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { env } from '../../config/env.js';
+import { requirePermission } from './productos-creditos.routes.js';
 import {
   listBancos,
   createBanco,
@@ -61,6 +63,9 @@ const formatoSchema = z.object({
 });
 
 export async function configuracionFinancieraRoutes(app: FastifyInstance) {
+  // Rates set the interest of the products: writing them needs a session with permission.
+  const puedeEditarTasas = { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] };
+
   // ==========================================
   // BANCOS
   // ==========================================
@@ -98,28 +103,38 @@ export async function configuracionFinancieraRoutes(app: FastifyInstance) {
     return reply.send(list);
   });
 
-  app.post('/tasas', async (request: FastifyRequest, reply: FastifyReply) => {
+  app.post('/tasas', puedeEditarTasas, async (request: FastifyRequest, reply: FastifyReply) => {
     const parsed = tasaSchema.parse(request.body);
     const saved = await createOrUpdateTasa(parsed);
     return reply.code(201).send(saved);
   });
 
-  app.delete('/tasas/:id', async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+  app.delete<{ Params: { id: string } }>('/tasas/:id', puedeEditarTasas, async (request, reply) => {
     const id = parseInt(request.params.id, 10);
     await deleteTasa(id);
     return reply.code(204).send();
   });
 
-  app.post('/tasas/validar-endpoint', async (request: FastifyRequest<{ Body: { url?: string } }>, reply: FastifyReply) => {
+  app.post('/tasas/validar-endpoint', puedeEditarTasas, async (request, reply) => {
     const body = (request.body as { url?: string }) || {};
     const res = await validarEndpointDatosGovCo(body.url);
     return reply.send(res);
   });
 
-  app.post('/tasas/sincronizar', async (request: FastifyRequest<{ Body: { url?: string } }>, reply: FastifyReply) => {
+  app.post('/tasas/sincronizar', puedeEditarTasas, async (request, reply) => {
     const body = (request.body as { url?: string }) || {};
     const res = await sincronizarTasasDesdeDatosGovCo(body.url);
     return reply.send(res);
+  });
+
+  // Monthly job: Vercel calls it (vercel.json > crons) and sends CRON_SECRET as the bearer token.
+  app.get('/tasas/actualizacion-mensual', async (request, reply) => {
+    if (!env.CRON_SECRET || request.headers.authorization !== `Bearer ${env.CRON_SECRET}`) {
+      return reply.code(401).send({ message: 'No autorizado' });
+    }
+    const { mensaje, interesCorriente } = await sincronizarTasasDesdeDatosGovCo();
+    request.log.info({ interesCorriente }, mensaje);
+    return reply.send({ mensaje, interesCorriente });
   });
 
   // ==========================================

@@ -135,7 +135,7 @@ const tblAtributoSchema = z.object({
     obligatorioDefault: z.boolean().nullable().optional(),
     activo: z.boolean().nullable().optional()
 });
-function requirePermission(permission) {
+export function requirePermission(permission) {
     return async (request, reply) => {
         const user = request.user;
         if (!user?.permissions?.includes(permission)) {

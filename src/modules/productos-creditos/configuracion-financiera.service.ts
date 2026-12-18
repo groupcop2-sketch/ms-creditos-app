@@ -421,6 +421,49 @@ export async function validarEndpointDatosGovCo(urlOrInput?: string) {
   }
 }
 
+/** Credits stored the monthly rate with 4 decimals, so 2.16249 became 2.1625 (above the usury rate). */
+async function ensureTasasCincoDecimales() {
+  const { rows } = await pool.query<{ tabla: string; columna: string }>(
+    `select table_name as tabla, column_name as columna from information_schema.columns
+     where table_schema = 'Creditos' and numeric_scale = 4 and (table_name, column_name) in (
+       ('TBL_CREDITOS', 'val_tasa'), ('TBL_CREDITO_DECISIONES', 'tasa_aprobada'),
+       ('TBL_CREDITO_PROPUESTAS', 'tasa_mensual'), ('TBL_CREDITO_LIQUIDACIONES_FINALES', 'tasa_mensual'))`);
+  for (const { tabla, columna } of rows) {
+    await pool.query(`alter table "Creditos"."${tabla}" alter column ${columna} type numeric(10,5)`);
+  }
+}
+
+/**
+ * Sets INTERES CORRIENTE of every product to this month's usury rate (monthly equivalent, base 360).
+ * Products with a flat total interest (MTB) keep theirs: their formula does not use this rate.
+ */
+export async function aplicarInteresCorrienteAProductos(hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' })) {
+  const ano = Number(hoy.slice(0, 4));
+  const mes = MONTH_NAMES[Number(hoy.slice(5, 7)) - 1];
+  const tasa = await pool.query<{ tasa_mensual: string }>(
+    `select tasa_mensual from "Creditos"."TBL_TASAS_REFERENCIA" where tipo_tasa = 'USURA' and base = 360 and mes = $1 and ano = $2`, [mes, ano]);
+  if (!tasa.rows[0]) return { mes, ano, tasaMensual: null, productos: [] };
+
+  const tasaMensual = Number(tasa.rows[0].tasa_mensual);
+  const cambios = await pool.query<{ id: number; nombre: string; anterior: string | null }>(
+    `with previo as (
+       select a.id_producto_atributo, a.porcentaje, p.id_producto_credito, p.nombre
+       from "Creditos"."TBL_PRODUCTO_CREDITO_ATRIBUTOS" a
+       join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = a.id_producto_credito
+       where translate(upper(a.nombre), 'ÁÉÍÓÚ', 'AEIOU') like '%INTERES CORRIENTE%'
+         and coalesce(a.modo_calculo, 'PORCENTAJE') = 'PORCENTAJE'
+         and a.porcentaje is distinct from $1::numeric
+         and not exists (
+           select 1 from "Creditos"."TBL_PRODUCTO_CREDITO_ATRIBUTOS" f
+           join "Creditos"."TBL_TIPOS_CALCULO_CREDITO" t on t.id_tipo_calculo = f.id_tipo_calculo
+           where f.id_producto_credito = a.id_producto_credito and t.codigo = 'INTERES_TOTAL_CREDITO')
+     )
+     update "Creditos"."TBL_PRODUCTO_CREDITO_ATRIBUTOS" a set porcentaje = $1::numeric
+     from previo where a.id_producto_atributo = previo.id_producto_atributo
+     returning previo.id_producto_credito as id, previo.nombre, previo.porcentaje as anterior`, [tasaMensual]);
+  return { mes, ano, tasaMensual, productos: cambios.rows.map((r) => ({ ...r, anterior: r.anterior === null ? null : Number(r.anterior) })) };
+}
+
 export async function sincronizarTasasDesdeDatosGovCo(urlOrDataset?: string) {
   // Por defecto consultamos el dataset oficial certificado de la Superfinanciera en datos.gov.co
   // pare-7x5i: Tasa de Interés Bancario Corriente (TIBC)
@@ -429,6 +472,10 @@ export async function sincronizarTasasDesdeDatosGovCo(urlOrDataset?: string) {
     endpoint = `https://www.datos.gov.co/resource/pare-7x5i.json?modalidad=CONSUMO%20Y%20ORDINARIO&$order=vigencia_desde%20DESC&$limit=20`;
   } else if (!endpoint.startsWith('http')) {
     endpoint = `https://www.datos.gov.co/resource/${endpoint}.json?$order=vigencia_desde%20DESC&$limit=20`;
+  }
+  // These rates set the interest of the products: only the official source is accepted.
+  if (!/^https:\/\/www\.datos\.gov\.co\//i.test(endpoint)) {
+    throw new SecurityError('Solo se pueden sincronizar tasas desde https://www.datos.gov.co', 400);
   }
 
   const resp = await fetch(endpoint);
@@ -482,8 +529,13 @@ export async function sincronizarTasasDesdeDatosGovCo(urlOrDataset?: string) {
     }
   }
 
+  await ensureTasasCincoDecimales();
+  const interes = await aplicarInteresCorrienteAProductos();
   return {
-    mensaje: `Sincronización completada exitosamente. Se actualizaron ${sincronizados} registros de tasas (IBC y usura).`,
+    mensaje: `Se actualizaron ${sincronizados} registros de tasas (IBC y usura). ` + (interes.tasaMensual === null
+      ? `La tasa de ${interes.mes} ${interes.ano} aún no está publicada: los productos conservan su interés corriente.`
+      : `Interés corriente de ${interes.mes} ${interes.ano}: ${interes.tasaMensual}%. Productos que cambiaron: ${interes.productos.length}.`),
+    interesCorriente: interes,
     tasasActualizadas: sincronizados,
     registros: await listTasas('USURA')
   };

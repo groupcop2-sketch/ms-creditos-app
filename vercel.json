@@ -1,4 +1,7 @@
 {
+  "crons": [
+    { "path": "/api/v1/tasas/actualizacion-mensual", "schedule": "0 11 1-3 * *" }
+  ],
   "headers": [
     {
       "source": "/api/(.*)",
