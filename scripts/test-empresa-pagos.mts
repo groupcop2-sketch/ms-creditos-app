@@ -66,7 +66,7 @@ try {
 
   // Report: validated against the cuenta, resending replaces, the financiera sees one.
   const vista = (await call(emp, 'GET', `/empresa-pagos/periodos/${periodo}`)).body;
-  assert.ok(vista.puedeReportar);
+  assert.ok(vista.puedeReportar, vista.message);
   const leido = await call(emp, 'POST', '/empresa-pagos/leer-archivo', { periodo, texto: '\uFEFF' + vista.formato });
   assert.equal(leido.status, 200, leido.body.message);
   assert.ok(leido.body.items.every((i: any) => i.resultado === 'COMPLETO'), 'el formato descargado debe conciliar completo');
@@ -121,6 +121,23 @@ try {
   await assert.rejects(changePortalPassword(cliente, 'otra', 'ClaveNueva1'), /actual no es correcta/);
   await changePortalPassword(cliente, 'ClaveVieja1', 'ClaveNueva1');
   assert.ok(await bcrypt.compare('ClaveNueva1', (await run('select v_password_hash as h from "Creditos"."TBL_CLIENTES_PORTAL" where id_cliente_portal = $1', [cliente])).rows[0].h));
+
+  // Bank certificate: required while the document validation is open (whatever the filing date), then uploaded and approved.
+  const { listSoportesCliente, subirSoporteCliente, revisarSoporteCliente } = await import('../src/modules/creditos/soportes-cliente.ts');
+  const creditoCon = async (estados: string) => (await run(`select ce.id_credito as id from "Creditos"."TBL_CREDITO_ETAPAS" ce
+    inner join "Creditos"."TBL_ETAPAS_CREDITO" e on e.id_etapa_credito = ce.id_etapa_credito
+    where upper(e.des_etapa) like '%DOCUMENTAL%' and ce.estado_etapa in (${estados}) order by ce.id_credito limit 1`)).rows[0].id;
+  const pideBancario = (r: any) => r.faltantes.some((f: any) => f.tipo === 'CERTIFICADO_BANCARIO');
+  const abierto = await creditoCon("'EN_PROCESO','PENDIENTE'"), validado = await creditoCon("'APROBADA'");
+  await run(`delete from "Creditos"."TBL_CREDITO_SOPORTES_CLIENTE" where tipo = 'CERTIFICADO_BANCARIO' and id_credito = any($1)`, [[abierto, validado]]);
+  assert.equal(pideBancario(await listSoportesCliente(abierto)), true);
+  assert.equal(pideBancario(await listSoportesCliente(validado)), false);
+  const archivo = { nombre: 'cert.pdf', mimeType: 'application/pdf', base64: Buffer.from('%PDF-1.4').toString('base64') };
+  const subido = (await subirSoporteCliente(abierto, { tipo: 'CERTIFICADO_BANCARIO', archivo })).soportes.find((s) => s.tipo === 'CERTIFICADO_BANCARIO')!;
+  assert.equal(subido.estado, 'PENDIENTE');
+  const revisado = await revisarSoporteCliente(subido.id, { estado: 'APROBADO' });
+  assert.equal(revisado.soportes.find((s) => s.id === subido.id)!.estado, 'APROBADO');
+  assert.equal(pideBancario(revisado), false);
 
   // Brand: the company's admin changes look only; the banner is served in public.
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';

@@ -137,8 +137,6 @@ export async function assertEtapaAbierta(creditoId, match, accion) {
     }
 }
 const IDENTIDAD = ['CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO'];
-/** Requests filed from this date need the bank certificate; older ones in progress are not blocked by it. */
-const CERTIFICADO_BANCARIO_DESDE = '2026-12-18';
 /** Required slots without any uploaded file: identity files, bank certificate (when required) and one certificate per debt. */
 export function calcularFaltantes(compras, soportes, requiereBancario = false) {
     const faltantes = [];
@@ -153,14 +151,13 @@ export function calcularFaltantes(compras, soportes, requiereBancario = false) {
     }
     return faltantes;
 }
-/** Files not yet approved plus required files never uploaded. */
+/** Files not yet approved plus required files never uploaded. Checked before approving the stage, so the bank certificate is always required. */
 export async function countSoportesClientePendientes(client, creditoId) {
     await ensureSoportesClienteTables(client);
     const compras = await client.query('select id_compra_cartera as id from "Creditos"."TBL_CREDITO_COMPRAS_CARTERA" where id_credito = $1', [creditoId]);
     const soportes = await client.query(`select tipo, id_compra_cartera as "idCompraCartera", estado
      from "Creditos"."TBL_CREDITO_SOPORTES_CLIENTE" where id_credito = $1`, [creditoId]);
-    const credito = await client.query('select fec_radicacion >= $2::date as requiere from "Creditos"."TBL_CREDITOS" where id_credito = $1', [creditoId, CERTIFICADO_BANCARIO_DESDE]);
-    return soportes.rows.filter((item) => item.estado !== 'APROBADO').length + calcularFaltantes(compras.rows, soportes.rows, Boolean(credito.rows[0]?.requiere)).length;
+    return soportes.rows.filter((item) => item.estado !== 'APROBADO').length + calcularFaltantes(compras.rows, soportes.rows, true).length;
 }
 /**
  * A document validation stage approved with no client files (migrated credits) may be reopened to validate it again,
@@ -218,9 +215,9 @@ export async function subirSoporteCliente(creditoId, input) {
 }
 export async function listSoportesCliente(creditoId) {
     await ensureSoportesClienteTables();
-    const [credito, compras, soportes] = await Promise.all([
-        pool.query(`select modalidad_desembolso, val_compra_cartera, val_efectivo, val_monto_solicitado, fec_radicacion >= $2::date as requiere_bancario
-       from "Creditos"."TBL_CREDITOS" where id_credito = $1`, [creditoId, CERTIFICADO_BANCARIO_DESDE]),
+    const [credito, compras, soportes, etapas] = await Promise.all([
+        pool.query(`select modalidad_desembolso, val_compra_cartera, val_efectivo, val_monto_solicitado
+       from "Creditos"."TBL_CREDITOS" where id_credito = $1`, [creditoId]),
         pool.query(`select id_compra_cartera, entidad, valor from "Creditos"."TBL_CREDITO_COMPRAS_CARTERA"
        where id_credito = $1 order by id_compra_cartera`, [creditoId]),
         pool.query(`select s.id_soporte, s.id_compra_cartera, s.tipo, s.nombre_archivo, s.mime_type, s.tamano_bytes, s.estado,
@@ -228,18 +225,22 @@ export async function listSoportesCliente(creditoId) {
        from "Creditos"."TBL_CREDITO_SOPORTES_CLIENTE" s
        left join "Creditos"."TBL_USUARIOS" u on u.id_usuario = s.id_usuario_revision
        where s.id_credito = $1
-       order by s.id_compra_cartera nulls first, s.tipo, s.id_soporte`, [creditoId])
+       order by s.id_compra_cartera nulls first, s.tipo, s.id_soporte`, [creditoId]),
+        pool.query(`select e.des_etapa, ce.estado_etapa from "Creditos"."TBL_CREDITO_ETAPAS" ce
+       inner join "Creditos"."TBL_ETAPAS_CREDITO" e on e.id_etapa_credito = ce.id_etapa_credito where ce.id_credito = $1`, [creditoId])
     ]);
     if (!credito.rowCount)
         throw new SecurityError('Credito no encontrado', 404);
     const row = credito.rows[0];
+    // Credits validated before the bank certificate existed must not show it as missing.
+    const validada = etapas.rows.some((item) => item.estado_etapa === 'APROBADA' && esEtapaValidacionDocumental(normalizeStage(item.des_etapa)));
     const comprasMapped = compras.rows.map((item) => ({ id: item.id_compra_cartera, entidad: item.entidad, valor: Number(item.valor) }));
     return {
         modalidad: row.modalidad_desembolso,
         valorCompraCartera: Number(row.val_compra_cartera),
         valorEfectivo: row.val_efectivo == null ? Number(row.val_monto_solicitado ?? 0) : Number(row.val_efectivo),
         compras: comprasMapped,
-        faltantes: calcularFaltantes(comprasMapped, soportes.rows.map((item) => ({ tipo: item.tipo, idCompraCartera: item.id_compra_cartera })), Boolean(row.requiere_bancario)),
+        faltantes: calcularFaltantes(comprasMapped, soportes.rows.map((item) => ({ tipo: item.tipo, idCompraCartera: item.id_compra_cartera })), !validada),
         soportes: soportes.rows.map((item) => ({
             id: item.id_soporte,
             idCompraCartera: item.id_compra_cartera,
