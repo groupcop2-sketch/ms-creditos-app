@@ -1,10 +1,10 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
-import { env } from '../../config/env.js';
 import { sendMail } from '../../lib/mailer.js';
 import { pool } from '../../lib/db.js';
 import { createCredito, propuestasPendientes, responderPropuestaCredito, simularCredito } from '../creditos/creditos.service.js';
 import { SecurityError } from '../security/security.service.js';
+import { baseEnlacesPortal } from '../plataforma/plataforma.service.js';
 import { iniciarVerificacionJumio } from '../jumio/jumio.service.js';
 import { notificarSolicitudPagaduria } from '../creditos/notificaciones-cliente.js';
 import { decodeArchivo, guardarModalidadCredito, listSoportesCliente, subirSoporteCliente, validarModalidad } from '../creditos/soportes-cliente.js';
@@ -181,7 +181,7 @@ export async function registerPortalClient(input) {
        values ($1, 'CONFIRMAR_CORREO', $2, now() + interval '24 hours')`, [created.rows[0].id_cliente_portal, token]);
         await client.query('commit');
         const cliente = await getPortalClientById(created.rows[0].id_cliente_portal);
-        const confirmUrl = `${env.APP_PUBLIC_URL.replace(/\/$/, '')}/portal?confirm=${token}`;
+        const confirmUrl = `${await baseEnlacesPortal()}/?confirm=${token}`;
         let emailSent = false;
         try {
             const mail = await sendMail({
@@ -269,7 +269,7 @@ export async function loginPortalClient(input) {
     if (!ok)
         throw new SecurityError('Credenciales invalidas', 401);
     if (!result.rows[0].ind_correo_confirmado) {
-        throw new SecurityError('Debes activar tu cuenta desde el enlace enviado a tu correo', 403);
+        throw new SecurityError('Debes activar tu cuenta desde el enlace enviado a tu correo. Si no lo tienes o venció, usa «¿Olvidaste tu contraseña?»', 403);
     }
     return mapCliente(result.rows[0]);
 }
@@ -279,13 +279,14 @@ export async function getPortalClientById(clienteId) {
         throw new SecurityError('Cliente no encontrado', 404);
     return mapCliente(result.rows[0]);
 }
+/** Opening the link twice is fine: confirming again changes nothing. */
 export async function confirmPortalEmail(input) {
     const tokenResult = await pool.query(`select id_cliente_token, id_cliente_portal
      from "Creditos"."TBL_CLIENTE_TOKENS"
-     where token = $1 and tipo_token = 'CONFIRMAR_CORREO' and usado = false and fec_expira > now()
+     where token = $1 and tipo_token = 'CONFIRMAR_CORREO' and fec_expira > now()
      limit 1`, [normalizeText(input.token)]);
     if (!tokenResult.rowCount)
-        throw new SecurityError('Token de activacion invalido o vencido', 400);
+        throw new SecurityError('El enlace de activación no es válido o ya venció. Usa «¿Olvidaste tu contraseña?» para activar tu cuenta con un enlace nuevo', 400);
     const client = await pool.connect();
     try {
         await client.query('begin');
@@ -311,7 +312,7 @@ export async function requestPortalPasswordReset(input) {
     const token = crypto.randomBytes(32).toString('hex');
     await pool.query(`insert into "Creditos"."TBL_CLIENTE_TOKENS" (id_cliente_portal, tipo_token, token, fec_expira)
      values ($1, 'RECUPERAR_PASSWORD', $2, now() + interval '1 hour')`, [cliente.id, token]);
-    const resetUrl = `${env.APP_PUBLIC_URL.replace(/\/$/, '')}/portal?reset=${token}`;
+    const resetUrl = `${await baseEnlacesPortal()}/?reset=${token}`;
     const mail = await sendMail({
         to: cliente.correo,
         subject: 'Recupera tu contraseña del portal P&S',
@@ -327,8 +328,7 @@ export async function requestPortalPasswordReset(input) {
     });
     return {
         sent: true,
-        emailSent: mail.sent,
-        resetUrl: mail.sent ? undefined : resetUrl
+        emailSent: mail.sent
     };
 }
 export async function resetPortalPassword(input) {
@@ -337,12 +337,13 @@ export async function resetPortalPassword(input) {
      where token = $1 and tipo_token = 'RECUPERAR_PASSWORD' and usado = false and fec_expira > now()
      limit 1`, [normalizeText(input.token)]);
     if (!tokenResult.rowCount)
-        throw new SecurityError('Token invalido o vencido', 400);
+        throw new SecurityError('El enlace no es válido o ya venció. Solicita uno nuevo', 400);
     const passwordHash = await bcrypt.hash(input.password, 10);
     const client = await pool.connect();
     try {
         await client.query('begin');
-        await client.query('update "Creditos"."TBL_CLIENTES_PORTAL" set v_password_hash = $1, fec_actualizacion = now() where id_cliente_portal = $2', [passwordHash, tokenResult.rows[0].id_cliente_portal]);
+        // The link arrived at the client's email, so it also activates the account.
+        await client.query('update "Creditos"."TBL_CLIENTES_PORTAL" set v_password_hash = $1, ind_correo_confirmado = true, fec_actualizacion = now() where id_cliente_portal = $2', [passwordHash, tokenResult.rows[0].id_cliente_portal]);
         await client.query('update "Creditos"."TBL_CLIENTE_TOKENS" set usado = true where id_cliente_token = $1', [tokenResult.rows[0].id_cliente_token]);
         await client.query('commit');
     }

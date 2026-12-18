@@ -4,6 +4,7 @@ import { pool } from '../../lib/db.js';
 import { env } from '../../config/env.js';
 import { sendMail } from '../../lib/mailer.js';
 import { SecurityError } from '../security/security.service.js';
+import { baseEnlacesPortal } from '../plataforma/plataforma.service.js';
 // ----------------------------------------------------
 // STATE MACHINE TRANSITION RULES
 // ----------------------------------------------------
@@ -594,13 +595,13 @@ export class DocuSignClient {
                             userName: payload.firmante.nombre,
                             email: payload.firmante.correo,
                             recipientId: '1',
-                            returnUrl: `${env.APP_PUBLIC_URL}/portal/firmas/docusign?status=completed&envelopeId=${body.envelopeId}`
+                            returnUrl: `${await baseEnlacesPortal()}/portal/firmas/docusign?status=completed&envelopeId=${body.envelopeId}`
                         })
                     });
                     const viewData = viewRes.ok ? await viewRes.json() : { url: '' };
                     return {
                         envelopeId: body.envelopeId,
-                        signUrl: viewData.url || `${env.APP_PUBLIC_URL}/portal/firmas/docusign?envelopeId=${body.envelopeId}`,
+                        signUrl: viewData.url || `${await baseEnlacesPortal()}/portal/firmas/docusign?envelopeId=${body.envelopeId}`,
                         status: 'SENT',
                         mode: 'LIVE'
                     };
@@ -612,7 +613,7 @@ export class DocuSignClient {
         }
         // SIMULATION MODE: Generates an official DocuSign-like envelope
         const envelopeId = `DOCU-ENV-${crypto.randomUUID().slice(0, 18).toUpperCase()}`;
-        const signUrl = `${env.APP_PUBLIC_URL}/portal/firmas/docusign?envelopeId=${envelopeId}`;
+        const signUrl = `${await baseEnlacesPortal()}/portal/firmas/docusign?envelopeId=${envelopeId}`;
         return {
             envelopeId,
             signUrl,

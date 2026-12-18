@@ -231,6 +231,10 @@ export async function getUrlPortal() {
         return env.PORTAL_PUBLIC_URL || null;
     }
 }
+/** Base (no trailing slash) for links a client opens: activation, password, signature and identity. */
+export async function baseEnlacesPortal() {
+    return ((await getUrlPortal()) ?? env.APP_PUBLIC_URL).replace(/\/$/, '');
+}
 /**
  * Tenant admins can manage users and roles, but not the vendor's SUPER ADMIN access:
  * only a super admin can grant/revoke superadmin:config or edit a role/user that has it.

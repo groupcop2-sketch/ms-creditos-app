@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { env } from '../../config/env.js';
 import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
+import { baseEnlacesPortal } from '../plataforma/plataforma.service.js';
 async function withClient(runner) {
     const client = await pool.connect();
     try {
@@ -59,7 +60,7 @@ async function callZapSign(input) {
         const token = crypto.randomBytes(18).toString('hex');
         return {
             externalId: `mock_${token}`,
-            signUrl: `${env.APP_PUBLIC_URL}/portal?firma=${token}`,
+            signUrl: `${await baseEnlacesPortal()}/portal?firma=${token}`,
             raw: { mode: 'mock', token }
         };
     }

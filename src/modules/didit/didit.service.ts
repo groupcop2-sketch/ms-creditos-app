@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { pool } from '../../lib/db.js';
 import { env } from '../../config/env.js';
+import { baseEnlacesPortal } from '../plataforma/plataforma.service.js';
 import { SecurityError } from '../security/security.service.js';
 import { verificarIntegracionActiva } from '../financieras/financieras.service.js';
 
@@ -137,10 +138,7 @@ export async function crearSesionDidit(params: {
   const clienteId = params.clienteId || null;
   const vendorData = params.vendorData || `credito:${params.creditoId}:cliente:${clienteId || 0}`;
 
-  const callbackBase = params.callbackUrl ||
-    (env.APP_PUBLIC_URL?.startsWith('http')
-      ? `${env.APP_PUBLIC_URL}/?didit=done`
-      : 'https://portal-creditos-three.vercel.app/?didit=done');
+  const callbackBase = params.callbackUrl || `${await baseEnlacesPortal()}/?didit=done`;
 
   const createSessionUrl = `${baseUrl.replace(/\/+$/, '')}/session/`;
   const requestBody = {
