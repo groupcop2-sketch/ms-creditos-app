@@ -148,6 +148,14 @@ try {
   assert.ok(m.body.bannerUrl);
   assert.equal((await app.inject({ url: m.body.bannerUrl })).headers['content-type'], 'image/png');
   assert.equal((await call(admin, 'PUT', '/plataforma/marca', { ...marca, banner: { mimeType: 'image/svg+xml', base64: png } })).status, 400);
+  // The inside banner is independent: saving or removing it never touches the login one.
+  const { banner: _, ...sinBanner } = marca;
+  const interno = (await call(admin, 'PUT', '/plataforma/marca', { ...sinBanner, bannerInterno: marca.banner })).body;
+  assert.match(interno.bannerInternoUrl, /banner-interno/);
+  assert.equal((await app.inject({ url: interno.bannerInternoUrl })).headers['content-type'], 'image/png');
+  assert.equal(interno.bannerUrl, m.body.bannerUrl);
+  const quitado = (await call(admin, 'PUT', '/plataforma/marca', { ...sinBanner, bannerInterno: null })).body;
+  assert.deepEqual([quitado.bannerInternoUrl, quitado.bannerUrl], [null, m.body.bannerUrl]);
 
   console.log(`reporte de ${pagos.length} empleados por ${reporte.total} aplicado · empleado inactivado con ${inact.body.creditosConSaldo} créditos con saldo · marca y accesos OK`);
   console.log('OK');

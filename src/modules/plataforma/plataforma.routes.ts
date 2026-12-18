@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { JwtUserPayload } from '../../types/auth.js';
 import {
-  ensurePlataforma, getBanner, getBranding, getConfigPlataforma, getLogo, guardarConfigPlataforma, guardarLogo, guardarMarca, PERMISO_MARCA, PERMISO_SUPERADMIN
+  ensurePlataforma, getBanner, getBannerInterno, getBranding, getConfigPlataforma, getLogo, guardarConfigPlataforma, guardarLogo, guardarMarca, PERMISO_MARCA, PERMISO_SUPERADMIN
 } from './plataforma.service.js';
 
 const fecha = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullish().or(z.literal('').transform(() => null));
@@ -43,7 +43,7 @@ async function requireMarca(request: FastifyRequest, reply: FastifyReply) {
 
 const imagen = z.object({ mimeType: z.string(), base64: z.string().min(10) }).nullable();
 const marcaSchema = configSchema.pick({ nombreComercial: true, colorPrimario: true, colorAcento: true })
-  .extend({ logo: imagen.optional(), banner: imagen.optional() });
+  .extend({ logo: imagen.optional(), banner: imagen.optional(), bannerInterno: imagen.optional() });
 
 const usuarioId = (request: FastifyRequest) => {
   const sub = (request.user as JwtUserPayload | undefined)?.sub;
@@ -56,7 +56,7 @@ export async function plataformaRoutes(app: FastifyInstance) {
   // Public: login screens and the client portal read the brand before anyone signs in.
   app.get('/branding', async () => getBranding());
 
-  for (const [ruta, leer] of [['/logo', getLogo], ['/banner', getBanner]] as const) {
+  for (const [ruta, leer] of [['/logo', getLogo], ['/banner', getBanner], ['/banner-interno', getBannerInterno]] as const) {
     app.get(ruta, async (_request, reply) => {
       const img = await leer();
       if (!img) return reply.code(404).send({ message: 'Sin imagen' });

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ensurePlataforma, getBanner, getBranding, getConfigPlataforma, getLogo, guardarConfigPlataforma, guardarLogo, guardarMarca, PERMISO_MARCA, PERMISO_SUPERADMIN } from './plataforma.service.js';
+import { ensurePlataforma, getBanner, getBannerInterno, getBranding, getConfigPlataforma, getLogo, guardarConfigPlataforma, guardarLogo, guardarMarca, PERMISO_MARCA, PERMISO_SUPERADMIN } from './plataforma.service.js';
 const fecha = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullish().or(z.literal('').transform(() => null));
 const url = z.string().trim().url().max(300).nullish().or(z.literal('').transform(() => null));
 const configSchema = z.object({
@@ -34,7 +34,7 @@ async function requireMarca(request, reply) {
 }
 const imagen = z.object({ mimeType: z.string(), base64: z.string().min(10) }).nullable();
 const marcaSchema = configSchema.pick({ nombreComercial: true, colorPrimario: true, colorAcento: true })
-    .extend({ logo: imagen.optional(), banner: imagen.optional() });
+    .extend({ logo: imagen.optional(), banner: imagen.optional(), bannerInterno: imagen.optional() });
 const usuarioId = (request) => {
     const sub = request.user?.sub;
     return sub ? Number(sub) : null;
@@ -43,7 +43,7 @@ export async function plataformaRoutes(app) {
     await ensurePlataforma().catch((err) => app.log.error(err, 'No se pudo preparar la configuracion de plataforma'));
     // Public: login screens and the client portal read the brand before anyone signs in.
     app.get('/branding', async () => getBranding());
-    for (const [ruta, leer] of [['/logo', getLogo], ['/banner', getBanner]]) {
+    for (const [ruta, leer] of [['/logo', getLogo], ['/banner', getBanner], ['/banner-interno', getBannerInterno]]) {
         app.get(ruta, async (_request, reply) => {
             const img = await leer();
             if (!img)

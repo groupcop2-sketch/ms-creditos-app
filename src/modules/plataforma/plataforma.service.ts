@@ -19,6 +19,7 @@ const HEX = /^#[0-9a-f]{6}$/i;
 type ConfigRow = {
   nombre_comercial: string; razon_social: string | null; nit: string | null; correo_soporte: string | null; telefono: string | null;
   color_primario: string; color_acento: string; logo_mime: string | null; logo_actualizado: Date | null; banner_mime: string | null; banner_actualizado: Date | null;
+  banner_interno_mime: string | null; banner_interno_actualizado: Date | null;
   url_admin: string | null; url_portal: string | null;
   licencia_plan: string | null; licencia_inicio: string | null; licencia_vencimiento: string | null;
   licencia_max_usuarios: number | null; licencia_estado: 'ACTIVA' | 'SUSPENDIDA'; fec_actualizacion: Date | null;
@@ -59,7 +60,9 @@ export function ensurePlataforma() {
       update "Creditos"."TBL_CONFIG_PLATAFORMA" set nombre_comercial = 'NOMIA', color_primario = '#12284D', color_acento = '#0FB37E'
       where id = 1 and nombre_comercial = 'Creditos App' and color_primario = '#14325c' and color_acento = '#c49a45';`);
     await pool.query(`alter table "Creditos"."TBL_CONFIG_PLATAFORMA" add column if not exists banner bytea null,
-      add column if not exists banner_mime varchar(60) null, add column if not exists banner_actualizado timestamp without time zone null`);
+      add column if not exists banner_mime varchar(60) null, add column if not exists banner_actualizado timestamp without time zone null,
+      add column if not exists banner_interno bytea null, add column if not exists banner_interno_mime varchar(60) null,
+      add column if not exists banner_interno_actualizado timestamp without time zone null`);
     await seedSuperAdmin();
     await sembrarPermisos([{ code: PERMISO_MARCA, descripcion: 'Cambiar logo, banner y colores de la empresa' }], 'usuarios:create');
   })().catch((err) => { lista = null; throw err; });
@@ -115,6 +118,7 @@ async function leerConfig() {
   await ensurePlataforma();
   const r = await pool.query<ConfigRow>(
     `select nombre_comercial, razon_social, nit, correo_soporte, telefono, color_primario, color_acento, logo_mime, logo_actualizado, banner_mime, banner_actualizado,
+       banner_interno_mime, banner_interno_actualizado,
        url_admin, url_portal, licencia_plan, licencia_inicio::text, licencia_vencimiento::text, licencia_max_usuarios, licencia_estado, fec_actualizacion
      from "Creditos"."TBL_CONFIG_PLATAFORMA" where id = 1`
   );
@@ -156,6 +160,8 @@ const logoUrl = (c: ConfigRow) => (c.logo_mime ? `/api/v1/plataforma/logo?v=${c.
 
 const bannerUrl = (c: ConfigRow) => (c.banner_mime ? `/api/v1/plataforma/banner?v=${c.banner_actualizado?.getTime() ?? 0}` : null);
 
+const bannerInternoUrl = (c: ConfigRow) => (c.banner_interno_mime ? `/api/v1/plataforma/banner-interno?v=${c.banner_interno_actualizado?.getTime() ?? 0}` : null);
+
 /** Public: what the login screens and the portal need. No license details. */
 export async function getBranding() {
   const c = await leerConfig();
@@ -166,6 +172,7 @@ export async function getBranding() {
     colorAcento: c.color_acento,
     logoUrl: logoUrl(c),
     bannerUrl: bannerUrl(c),
+    bannerInternoUrl: bannerInternoUrl(c),
     urlPortal: c.url_portal,
     correoSoporte: c.correo_soporte,
     licenciaVigente: lic.vigente
@@ -225,14 +232,17 @@ export async function guardarConfigPlataforma(input: ConfigPlataformaInput, usua
 }
 
 type ArchivoImagen = { mimeType: string; base64: string };
+/** `banner` = login screens; `banner_interno` = header inside the app and the portal. */
+type ColumnaImagen = 'logo' | 'banner' | 'banner_interno';
 
-/** Saves (or removes, with null) the logo or the banner. `columna` is fixed by the caller, never from the request. */
-async function guardarImagen(columna: 'logo' | 'banner', archivo: ArchivoImagen | null, usuarioId: number | null) {
+/** Saves (or removes, with null) one brand image. `columna` is fixed by the caller, never from the request. */
+async function guardarImagen(columna: ColumnaImagen, archivo: ArchivoImagen | null, usuarioId: number | null) {
   await ensurePlataforma();
   const max = columna === 'logo' ? LOGO_MAX_BYTES : BANNER_MAX_BYTES;
+  const nombre = columna.replace('_', ' ');
   const buffer = archivo ? Buffer.from(archivo.base64.replace(/^data:[^;]+;base64,/, ''), 'base64') : null;
-  if (archivo && !LOGO_MIME.includes(archivo.mimeType)) throw new SecurityError(`El ${columna} debe ser PNG, JPG o WEBP`, 400);
-  if (buffer && (!buffer.length || buffer.length > max)) throw new SecurityError(`El ${columna} debe pesar menos de ${max / 1024 / 1024} MB`, 400);
+  if (archivo && !LOGO_MIME.includes(archivo.mimeType)) throw new SecurityError(`El ${nombre} debe ser PNG, JPG o WEBP`, 400);
+  if (buffer && (!buffer.length || buffer.length > max)) throw new SecurityError(`El ${nombre} debe pesar menos de ${max / 1024 / 1024} MB`, 400);
   await pool.query(
     `update "Creditos"."TBL_CONFIG_PLATAFORMA" set ${columna} = $1, ${columna}_mime = $2, ${columna}_actualizado = now(), id_usuario_actualiza = $3 where id = 1`,
     [buffer, archivo?.mimeType ?? null, usuarioId]
@@ -246,11 +256,12 @@ export async function guardarLogo(archivo: ArchivoImagen | null, usuarioId: numb
 
 /** Look of the client company, edited by its own admins. Images: undefined = keep, null = remove. Returns the public brand (no license data). */
 export async function guardarMarca(
-  input: { nombreComercial: string; colorPrimario: string; colorAcento: string; logo?: ArchivoImagen | null; banner?: ArchivoImagen | null },
+  input: { nombreComercial: string; colorPrimario: string; colorAcento: string; logo?: ArchivoImagen | null; banner?: ArchivoImagen | null; bannerInterno?: ArchivoImagen | null },
   usuarioId: number | null
 ) {
   if (input.logo !== undefined) await guardarImagen('logo', input.logo, usuarioId);
   if (input.banner !== undefined) await guardarImagen('banner', input.banner, usuarioId);
+  if (input.bannerInterno !== undefined) await guardarImagen('banner_interno', input.bannerInterno, usuarioId);
   await ensurePlataforma();
   await pool.query(
     'update "Creditos"."TBL_CONFIG_PLATAFORMA" set nombre_comercial = $1, color_primario = $2, color_acento = $3, id_usuario_actualiza = $4 where id = 1',
@@ -259,13 +270,14 @@ export async function guardarMarca(
   return getBranding();
 }
 
-async function getImagen(columna: 'logo' | 'banner') {
+async function getImagen(columna: ColumnaImagen) {
   await ensurePlataforma();
   const r = await pool.query<{ contenido: Buffer | null; mime: string | null }>(`select ${columna} as contenido, ${columna}_mime as mime from "Creditos"."TBL_CONFIG_PLATAFORMA" where id = 1`);
   return r.rows[0]?.contenido ? { contenido: r.rows[0].contenido, mime: r.rows[0].mime ?? 'image/png' } : null;
 }
 export const getLogo = () => getImagen('logo');
 export const getBanner = () => getImagen('banner');
+export const getBannerInterno = () => getImagen('banner_interno');
 
 /** Portal URL for client emails: platform setting first, then env. */
 export async function getUrlPortal() {
