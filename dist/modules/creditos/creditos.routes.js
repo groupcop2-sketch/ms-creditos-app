@@ -239,6 +239,7 @@ export async function creditosRoutes(app) {
                 salario: monto,
                 aportesLey: monto,
                 deduccionesNomina: monto,
+                deduccionesItems: z.array(z.object({ concepto: z.string().trim().min(1, 'Escribe el concepto de cada deducción').max(80), valor: z.number().min(0).max(1e12) })).max(30).optional(),
                 ingresosDemostrables: monto,
                 obligacionesCentrales: monto
             }),

@@ -434,7 +434,7 @@ async function createEmpleadoEmpresaWithClient(client, empresaId, input) {
             .map((item) => item?.trim())
             .filter(Boolean)
             .join(' ');
-    const created = await client.query(`insert into "Creditos"."TBL_EMPLEADOS_EMPRESA" (
+    const created = await client.query(`insert into "Creditos"."TBL_EMPLEADOS_EMPRESA" as e (
       id_empresa, id_tip_identificacion, v_identificacion, v_primer_nombre, v_segundo_nombre,
       v_primer_apellido, v_segundo_apellido, v_nombre_completo, v_correo, v_telefono,
       v_cargo, id_tipo_contrato, val_salario, id_banco, id_tipo_cuenta, v_cuenta_nomina,
@@ -448,26 +448,27 @@ async function createEmpleadoEmpresaWithClient(client, empresaId, input) {
       $21, $22
     )
     on conflict (id_empresa, v_identificacion) do update set
-      id_tip_identificacion = excluded.id_tip_identificacion,
+      id_tip_identificacion = coalesce(excluded.id_tip_identificacion, e.id_tip_identificacion),
       v_primer_nombre = excluded.v_primer_nombre,
       v_segundo_nombre = excluded.v_segundo_nombre,
       v_primer_apellido = excluded.v_primer_apellido,
       v_segundo_apellido = excluded.v_segundo_apellido,
       v_nombre_completo = excluded.v_nombre_completo,
-      v_correo = excluded.v_correo,
-      v_telefono = excluded.v_telefono,
-      v_cargo = excluded.v_cargo,
-      id_tipo_contrato = excluded.id_tipo_contrato,
-      val_salario = excluded.val_salario,
-      id_banco = excluded.id_banco,
-      id_tipo_cuenta = excluded.id_tipo_cuenta,
-      v_cuenta_nomina = excluded.v_cuenta_nomina,
-      ind_tiene_embargos = excluded.ind_tiene_embargos,
-      id_estado_civil = excluded.id_estado_civil,
-      num_personas_cargo = excluded.num_personas_cargo,
-      id_tipo_vivienda = excluded.id_tipo_vivienda,
-      fec_ingreso = excluded.fec_ingreso,
-      id_estado = excluded.id_estado,
+      v_correo = coalesce(excluded.v_correo, e.v_correo),
+      v_telefono = coalesce(excluded.v_telefono, e.v_telefono),
+      v_cargo = coalesce(excluded.v_cargo, e.v_cargo),
+      id_tipo_contrato = coalesce(excluded.id_tipo_contrato, e.id_tipo_contrato),
+      val_salario = coalesce(excluded.val_salario, e.val_salario),
+      id_banco = coalesce(excluded.id_banco, e.id_banco),
+      id_tipo_cuenta = coalesce(excluded.id_tipo_cuenta, e.id_tipo_cuenta),
+      v_cuenta_nomina = coalesce(excluded.v_cuenta_nomina, e.v_cuenta_nomina),
+      ind_tiene_embargos = coalesce($23::boolean, e.ind_tiene_embargos),
+      id_estado_civil = coalesce(excluded.id_estado_civil, e.id_estado_civil),
+      num_personas_cargo = coalesce($24::int, e.num_personas_cargo),
+      id_tipo_vivienda = coalesce(excluded.id_tipo_vivienda, e.id_tipo_vivienda),
+      fec_ingreso = coalesce(excluded.fec_ingreso, e.fec_ingreso),
+      -- A new upload never reactivates someone who left the company.
+      id_estado = coalesce($25::int, e.id_estado),
       fec_actualizacion = now()
     returning *`, [
         empresaId,
@@ -491,9 +492,43 @@ async function createEmpleadoEmpresaWithClient(client, empresaId, input) {
         nullableNumber(input.personasCargo) ?? 0,
         input.idTipoVivienda ?? null,
         input.fechaIngreso || null,
-        stateId
+        stateId,
+        input.tieneEmbargos ?? null,
+        nullableNumber(input.personasCargo),
+        input.idEstado ?? null
     ]);
     return mapEmpleado({ ...created.rows[0], estado: null });
+}
+export async function updateEmpleadoEmpresa(empresaId, empleadoId, input) {
+    const duplicado = await pool.query('select 1 from "Creditos"."TBL_EMPLEADOS_EMPRESA" where id_empresa = $1 and v_identificacion = $2 and id_empleado_empresa <> $3', [empresaId, normalizeText(input.identificacion), empleadoId]);
+    if (duplicado.rowCount)
+        throw new SecurityError('Otro empleado de la empresa ya tiene esa identificacion', 409);
+    const result = await pool.query(`update "Creditos"."TBL_EMPLEADOS_EMPRESA" set
+       id_tip_identificacion = $3, v_identificacion = $4, v_primer_nombre = $5, v_segundo_nombre = $6, v_primer_apellido = $7, v_segundo_apellido = $8,
+       v_nombre_completo = $9, v_correo = $10, v_telefono = $11, v_cargo = $12, id_tipo_contrato = $13, val_salario = $14, id_banco = $15, id_tipo_cuenta = $16,
+       v_cuenta_nomina = $17, ind_tiene_embargos = $18, id_estado_civil = $19, num_personas_cargo = $20, id_tipo_vivienda = $21, fec_ingreso = $22, fec_actualizacion = now()
+     where id_empresa = $1 and id_empleado_empresa = $2`, [
+        empresaId, empleadoId, input.idTipoIdentificacion ?? null, normalizeText(input.identificacion), normalizeText(input.primerNombre),
+        nullableText(input.segundoNombre), nullableText(input.primerApellido), nullableText(input.segundoApellido),
+        [input.primerNombre, input.segundoNombre, input.primerApellido, input.segundoApellido].map((x) => x?.trim()).filter(Boolean).join(' '),
+        nullableText(input.correo), nullableText(input.telefono), nullableText(input.cargo), input.idTipoContrato ?? null, nullableNumber(input.salario),
+        input.idBanco ?? null, input.idTipoCuenta ?? null, nullableText(input.cuentaNomina), Boolean(input.tieneEmbargos), input.idEstadoCivil ?? null,
+        nullableNumber(input.personasCargo) ?? 0, input.idTipoVivienda ?? null, input.fechaIngreso || null
+    ]);
+    if (!result.rowCount)
+        throw new SecurityError('Empleado no encontrado', 404);
+    return { updated: true };
+}
+/** Deactivating keeps the history. `creditosConSaldo` tells the analyst there is still money to collect (transfer the credit). */
+export async function updateEmpleadoEstado(empresaId, empleadoId, activo) {
+    const stateId = activo ? await getActiveStateId() : await getInactiveStateId();
+    const result = await pool.query('update "Creditos"."TBL_EMPLEADOS_EMPRESA" set id_estado = $3, fec_actualizacion = now() where id_empresa = $1 and id_empleado_empresa = $2 returning v_identificacion', [empresaId, empleadoId, stateId]);
+    if (!result.rowCount)
+        throw new SecurityError('Empleado no encontrado', 404);
+    const saldo = await pool.query(`select count(distinct c.id_credito)::int as total from "Creditos"."TBL_CREDITOS" c
+     inner join "Creditos"."TBL_CREDITO_CUOTAS" q on q.id_credito = c.id_credito and q.estado <> 'PAGADA'
+     where c.id_empresa = $1 and regexp_replace(c.v_identificacion_cliente, '\\D', '', 'g') = regexp_replace($2, '\\D', '', 'g')`, [empresaId, result.rows[0].v_identificacion]);
+    return { updated: true, creditosConSaldo: saldo.rows[0].total };
 }
 export async function bulkCreateEmpleadosEmpresa(empresaId, empleados) {
     return withClient(async (client) => {

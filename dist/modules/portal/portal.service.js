@@ -355,6 +355,19 @@ export async function resetPortalPassword(input) {
     }
     return { updated: true };
 }
+/** Change from inside the portal: the current password is required. */
+export async function changePortalPassword(clienteId, actual, nueva) {
+    const r = await pool.query('select v_password_hash from "Creditos"."TBL_CLIENTES_PORTAL" where id_cliente_portal = $1', [clienteId]);
+    if (!r.rowCount)
+        throw new SecurityError('Cliente no encontrado', 404);
+    // 400, not 401: the session is fine, the typed password is not.
+    if (!(await bcrypt.compare(actual, r.rows[0].v_password_hash)))
+        throw new SecurityError('La contraseña actual no es correcta', 400);
+    if (actual === nueva)
+        throw new SecurityError('La nueva contraseña debe ser diferente a la actual', 400);
+    await pool.query('update "Creditos"."TBL_CLIENTES_PORTAL" set v_password_hash = $1, fec_actualizacion = now() where id_cliente_portal = $2', [await bcrypt.hash(nueva, 10), clienteId]);
+    return { updated: true };
+}
 export async function listPortalProductosCredito() {
     const result = await pool.query(`select p.id_producto_credito as id, p.nombre, p.descripcion, p.monto_minimo, p.monto_maximo,
       p.plazo_minimo, p.plazo_maximo, p.tipo_tasa, tc.des_tipo_credito as tipo_credito,
@@ -446,6 +459,8 @@ export async function crearSolicitudPortalCredito(clienteId, input) {
     // Validate mode and files before creating the credit so a bad upload never leaves a half-created request.
     validarModalidad(input.modalidad, input.montoSolicitado, input.comprasCartera);
     input.comprasCartera.forEach((item) => decodeArchivo(item.archivo));
+    if (input.certificadoBancario)
+        decodeArchivo(input.certificadoBancario);
     const cliente = await getPortalClientById(clienteId);
     const comercial = nullableText(input.codigoVendedor)
         ? await findComercialByCode(input.codigoVendedor)
@@ -463,6 +478,8 @@ export async function crearSolicitudPortalCredito(clienteId, input) {
         plazo: input.plazo
     });
     await guardarModalidadCredito(nuevoCredito.id, input.modalidad, input.montoSolicitado, input.comprasCartera);
+    if (input.certificadoBancario)
+        await subirSoporteCliente(nuevoCredito.id, { tipo: 'CERTIFICADO_BANCARIO', archivo: input.certificadoBancario });
     await notificarSolicitudPagaduria(nuevoCredito.id);
     // Automatically initialize Jumio verification session for the new credit
     let jumioData = null;

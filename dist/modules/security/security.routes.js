@@ -1,6 +1,7 @@
 import { getLineasUsuario, listLineasNegocio, replaceLineasUsuario } from '../lineas-negocio/lineas-negocio.js';
 import { z } from 'zod';
 import { authenticateUser, changeUserPassword, createModule, createPermission, createRole, createSubmodule, createUser, hasUsers, getCurrentUser, ensureSecurityCatalog, getRolePermissions, listIdentificationTypes, listPermissions, listRoles, listUsers, listSecurityCatalogTree, listUserModuleAccessTree, replaceRolePermissions, replaceUserRoles, SecurityError, updatePermission, updateRole, updateUser } from './security.service.js';
+import { empresaDeUsuario } from '../pagadurias/usuarios-empresa.js';
 import { assertGestionSuperAdmin, getEstadoLicencia, PERMISO_SUPERADMIN } from '../plataforma/plataforma.service.js';
 const loginSchema = z.object({
     username: z.string().min(1),
@@ -75,15 +76,17 @@ export async function securityRoutes(app) {
         if (!licencia.vigente && !user.permissions.includes(PERMISO_SUPERADMIN)) {
             return reply.code(403).send({ message: `${licencia.motivo}. Contacta al proveedor del software.` });
         }
+        const empresa = await empresaDeUsuario(user.id);
         const token = await reply.jwtSign({
             sub: String(user.id),
             username: user.username,
             roles: user.roles,
-            permissions: user.permissions
+            permissions: user.permissions,
+            ...(empresa ? { empresaId: empresa.id } : {})
         });
         return {
             token,
-            user
+            user: { ...user, empresa }
         };
     });
     app.post('/auth/bootstrap', async (request, reply) => {

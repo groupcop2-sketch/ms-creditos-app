@@ -1,14 +1,18 @@
 import { env } from '../../config/env.js';
 import { pool } from '../../lib/db.js';
+import { sembrarPermisos } from '../creditos/permisos-etapa.js';
 import { ensureModule, ensureSubmodule, getActiveStateId, SecurityError } from '../security/security.service.js';
 /**
  * Platform settings for this installation (one installation per client company): brand (name, logo,
  * colors), URLs and the license we sell. Only users with superadmin:config (our team) can change it.
  */
 export const PERMISO_SUPERADMIN = 'superadmin:config';
+/** The client company's own admins can change its look (logo, banner, colors), never URLs or license. */
+export const PERMISO_MARCA = 'marca:update';
 const ROL_SUPERADMIN = 'SUPER ADMIN';
 const LOGO_MIME = ['image/png', 'image/jpeg', 'image/webp']; // no SVG: it could carry scripts
 const LOGO_MAX_BYTES = 1024 * 1024;
+const BANNER_MAX_BYTES = 2 * 1024 * 1024;
 const HEX = /^#[0-9a-f]{6}$/i;
 let lista = null;
 export function ensurePlataforma() {
@@ -44,7 +48,10 @@ export function ensurePlataforma() {
         alter column color_primario set default '#12284D', alter column color_acento set default '#0FB37E';
       update "Creditos"."TBL_CONFIG_PLATAFORMA" set nombre_comercial = 'NOMIA', color_primario = '#12284D', color_acento = '#0FB37E'
       where id = 1 and nombre_comercial = 'Creditos App' and color_primario = '#14325c' and color_acento = '#c49a45';`);
+        await pool.query(`alter table "Creditos"."TBL_CONFIG_PLATAFORMA" add column if not exists banner bytea null,
+      add column if not exists banner_mime varchar(60) null, add column if not exists banner_actualizado timestamp without time zone null`);
         await seedSuperAdmin();
+        await sembrarPermisos([{ code: PERMISO_MARCA, descripcion: 'Cambiar logo, banner y colores de la empresa' }], 'usuarios:create');
     })().catch((err) => { lista = null; throw err; });
     return lista;
 }
@@ -83,7 +90,7 @@ async function seedSuperAdmin() {
 const hoy = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
 async function leerConfig() {
     await ensurePlataforma();
-    const r = await pool.query(`select nombre_comercial, razon_social, nit, correo_soporte, telefono, color_primario, color_acento, logo_mime, logo_actualizado,
+    const r = await pool.query(`select nombre_comercial, razon_social, nit, correo_soporte, telefono, color_primario, color_acento, logo_mime, logo_actualizado, banner_mime, banner_actualizado,
        url_admin, url_portal, licencia_plan, licencia_inicio::text, licencia_vencimiento::text, licencia_max_usuarios, licencia_estado, fec_actualizacion
      from "Creditos"."TBL_CONFIG_PLATAFORMA" where id = 1`);
     return r.rows[0];
@@ -115,6 +122,7 @@ export async function getEstadoLicencia() {
     return evaluarLicencia(c, await usuariosActivos());
 }
 const logoUrl = (c) => (c.logo_mime ? `/api/v1/plataforma/logo?v=${c.logo_actualizado?.getTime() ?? 0}` : null);
+const bannerUrl = (c) => (c.banner_mime ? `/api/v1/plataforma/banner?v=${c.banner_actualizado?.getTime() ?? 0}` : null);
 /** Public: what the login screens and the portal need. No license details. */
 export async function getBranding() {
     const c = await leerConfig();
@@ -124,6 +132,7 @@ export async function getBranding() {
         colorPrimario: c.color_primario,
         colorAcento: c.color_acento,
         logoUrl: logoUrl(c),
+        bannerUrl: bannerUrl(c),
         urlPortal: c.url_portal,
         correoSoporte: c.correo_soporte,
         licenciaVigente: lic.vigente
@@ -172,25 +181,38 @@ export async function guardarConfigPlataforma(input, usuarioId) {
     ]);
     return getConfigPlataforma();
 }
-export async function guardarLogo(archivo, usuarioId) {
+/** Saves (or removes, with null) the logo or the banner. `columna` is fixed by the caller, never from the request. */
+async function guardarImagen(columna, archivo, usuarioId) {
     await ensurePlataforma();
-    if (!archivo) {
-        await pool.query('update "Creditos"."TBL_CONFIG_PLATAFORMA" set logo = null, logo_mime = null, logo_actualizado = now(), id_usuario_actualiza = $1 where id = 1', [usuarioId]);
-        return getConfigPlataforma();
-    }
-    if (!LOGO_MIME.includes(archivo.mimeType))
-        throw new SecurityError('El logo debe ser PNG, JPG o WEBP', 400);
-    const buffer = Buffer.from(archivo.base64.replace(/^data:[^;]+;base64,/, ''), 'base64');
-    if (!buffer.length || buffer.length > LOGO_MAX_BYTES)
-        throw new SecurityError('El logo debe pesar menos de 1 MB', 400);
-    await pool.query('update "Creditos"."TBL_CONFIG_PLATAFORMA" set logo = $1, logo_mime = $2, logo_actualizado = now(), id_usuario_actualiza = $3 where id = 1', [buffer, archivo.mimeType, usuarioId]);
+    const max = columna === 'logo' ? LOGO_MAX_BYTES : BANNER_MAX_BYTES;
+    const buffer = archivo ? Buffer.from(archivo.base64.replace(/^data:[^;]+;base64,/, ''), 'base64') : null;
+    if (archivo && !LOGO_MIME.includes(archivo.mimeType))
+        throw new SecurityError(`El ${columna} debe ser PNG, JPG o WEBP`, 400);
+    if (buffer && (!buffer.length || buffer.length > max))
+        throw new SecurityError(`El ${columna} debe pesar menos de ${max / 1024 / 1024} MB`, 400);
+    await pool.query(`update "Creditos"."TBL_CONFIG_PLATAFORMA" set ${columna} = $1, ${columna}_mime = $2, ${columna}_actualizado = now(), id_usuario_actualiza = $3 where id = 1`, [buffer, archivo?.mimeType ?? null, usuarioId]);
+}
+export async function guardarLogo(archivo, usuarioId) {
+    await guardarImagen('logo', archivo, usuarioId);
     return getConfigPlataforma();
 }
-export async function getLogo() {
+/** Look of the client company, edited by its own admins. Images: undefined = keep, null = remove. Returns the public brand (no license data). */
+export async function guardarMarca(input, usuarioId) {
+    if (input.logo !== undefined)
+        await guardarImagen('logo', input.logo, usuarioId);
+    if (input.banner !== undefined)
+        await guardarImagen('banner', input.banner, usuarioId);
     await ensurePlataforma();
-    const r = await pool.query('select logo, logo_mime from "Creditos"."TBL_CONFIG_PLATAFORMA" where id = 1');
-    return r.rows[0]?.logo ? { contenido: r.rows[0].logo, mime: r.rows[0].logo_mime ?? 'image/png' } : null;
+    await pool.query('update "Creditos"."TBL_CONFIG_PLATAFORMA" set nombre_comercial = $1, color_primario = $2, color_acento = $3, id_usuario_actualiza = $4 where id = 1', [input.nombreComercial, input.colorPrimario.toLowerCase(), input.colorAcento.toLowerCase(), usuarioId]);
+    return getBranding();
 }
+async function getImagen(columna) {
+    await ensurePlataforma();
+    const r = await pool.query(`select ${columna} as contenido, ${columna}_mime as mime from "Creditos"."TBL_CONFIG_PLATAFORMA" where id = 1`);
+    return r.rows[0]?.contenido ? { contenido: r.rows[0].contenido, mime: r.rows[0].mime ?? 'image/png' } : null;
+}
+export const getLogo = () => getImagen('logo');
+export const getBanner = () => getImagen('banner');
 /** Portal URL for client emails: platform setting first, then env. */
 export async function getUrlPortal() {
     try {

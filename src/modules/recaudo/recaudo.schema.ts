@@ -124,6 +124,22 @@ create table if not exists "Creditos"."TBL_RECAUDO_CIERRE_CARTERA" (
   dias_mora integer not null default 0,
   rango_mora varchar(10) not null
 );
+create table if not exists "Creditos"."TBL_RECAUDO_REPORTES" (
+  id_reporte serial primary key,
+  id_empresa integer not null references "Creditos"."TBL_EMPRESAS"(id_empresa),
+  id_cuenta_cobro integer not null references "Creditos"."TBL_CUENTAS_COBRO"(id_cuenta_cobro),
+  periodo char(7) not null,
+  pagos jsonb not null,
+  total numeric(18,2) not null,
+  fecha_giro date not null,
+  observacion text null,
+  estado varchar(20) not null default 'ENVIADO',
+  motivo_devolucion text null,
+  id_lote integer null,
+  id_usuario integer null,
+  fec_creacion timestamp without time zone not null default now()
+);
+create unique index if not exists ux_recaudo_reporte_pendiente on "Creditos"."TBL_RECAUDO_REPORTES"(id_cuenta_cobro) where estado = 'ENVIADO';
 `;
 
 let listo: Promise<void> | null = null;

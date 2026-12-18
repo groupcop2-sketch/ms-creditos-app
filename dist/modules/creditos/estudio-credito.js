@@ -31,6 +31,10 @@ export function calcularEstudio(tipo, variables, porcentaje) {
         cuotaMaxima: round2((Math.max(0, disponible) * porcentaje) / 100)
     };
 }
+/** The total always comes from the items when there are any: the browser's sum is never trusted. */
+export function totalizarDeducciones(v) {
+    return v.deduccionesItems?.length ? { ...v, deduccionesNomina: round2(v.deduccionesItems.reduce((s, i) => s + i.valor, 0)) } : v;
+}
 let estudiosTablaLista = false;
 export async function ensureCreditoEstudiosTable(client = pool) {
     if (estudiosTablaLista)
@@ -95,7 +99,8 @@ export async function registrarEstudioCredito(creditoId, input) {
         throw new SecurityError('El credito ya fue desembolsado: no se puede registrar otro estudio', 409);
     const porcentaje = input.porcentaje ?? PORCENTAJE_ESTUDIO_DEFECTO;
     // Recalculated here: the server never trusts totals sent by the browser.
-    const resultado = calcularEstudio(input.tipo, input.variables, porcentaje);
+    const variables = totalizarDeducciones(input.variables);
+    const resultado = calcularEstudio(input.tipo, variables, porcentaje);
     const cuotaSolicitada = toNumberOrNull(credito.rows[0].val_cuota_estimada);
     const viable = cuotaSolicitada == null ? resultado.cuotaMaxima > 0 : cuotaSolicitada <= resultado.cuotaMaxima;
     await pool.query(`insert into "Creditos"."TBL_CREDITO_ESTUDIOS" (
@@ -104,7 +109,7 @@ export async function registrarEstudioCredito(creditoId, input) {
     ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [
         creditoId,
         input.tipo,
-        JSON.stringify(input.variables),
+        JSON.stringify(variables),
         porcentaje,
         resultado.netoBase,
         resultado.minimoVariable,

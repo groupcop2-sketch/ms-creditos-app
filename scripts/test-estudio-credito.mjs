@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calcularEstudio } from '../src/modules/creditos/estudio-credito.ts';
+import { calcularEstudio, totalizarDeducciones } from '../src/modules/creditos/estudio-credito.ts';
 
 test('libranza: (salario - aportes)/2 - deducciones, por porcentaje', () => {
   const r = calcularEstudio('LIBRANZA', { salario: 3000000, aportesLey: 240000, deduccionesNomina: 300000 }, 70);
@@ -8,6 +8,13 @@ test('libranza: (salario - aportes)/2 - deducciones, por porcentaje', () => {
   assert.equal(r.minimoVariable, 1380000);
   assert.equal(r.disponible, 1080000);
   assert.equal(r.cuotaMaxima, 756000);
+});
+
+test('deducciones por item: el total sale de la suma y manda sobre el enviado', () => {
+  const v = totalizarDeducciones({ salario: 3000000, aportesLey: 240000, deduccionesNomina: 1, deduccionesItems: [{ concepto: 'Cooperativa', valor: 100000.1 }, { concepto: 'Embargo', valor: 199999.9 }] });
+  assert.equal(v.deduccionesNomina, 300000);
+  assert.equal(calcularEstudio('LIBRANZA', v, 70).cuotaMaxima, 756000);
+  assert.equal(totalizarDeducciones({ deduccionesNomina: 5 }).deduccionesNomina, 5);
 });
 
 test('libre inversion: (ingresos - centrales)/2, por porcentaje', () => {
@@ -50,6 +57,7 @@ test('faltantes: identidad siempre y un certificado por deuda', () => {
     { tipo: 'CEDULA_FRENTE', idCompraCartera: null }, { tipo: 'CEDULA_REVERSO', idCompraCartera: null },
     { tipo: 'FOTO_ROSTRO', idCompraCartera: null }, { tipo: 'CERTIFICADO_COMPRA_CARTERA', idCompraCartera: 7 }
   ]).length, 0);
+  assert.deepEqual(calcularFaltantes([], [], true).at(-1), { tipo: 'CERTIFICADO_BANCARIO', idCompraCartera: null });
 });
 
 import { construirCartaVisacion } from '../src/modules/creditos/visacion.ts';
@@ -60,7 +68,7 @@ test('carta de visacion: llena datos y marca los faltantes', () => {
   const carta = construirCartaVisacion(datos, extras, new Date(2026, 10, 17));
   assert.match(carta, /^Barranquilla, 17 de noviembre de 2026/);
   assert.match(carta, /la empresa ACME S\.A\.S\. con NIT 900\.1/);
-  assert.match(carta, /Cargo que desempeña: \[Cargo\]/);
+  assert.doesNotMatch(carta, /Cargo que desempeña|Tipo de contrato/);
   assert.match(carta, /girar dichos recursos a favor de Operadora Y/);
   assert.match(carta, /Plazo en meses: 24/);
 });

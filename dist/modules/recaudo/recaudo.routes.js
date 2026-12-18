@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { encabezados, parseArchivo, validarPlantilla } from './recaudo.logic.js';
 import { ensureRecaudo } from './recaudo.schema.js';
 import * as svc from './recaudo.service.js';
+import { aplicarReporte, conciliarReporte, devolverReporte, listarReportes } from './reportes-empresa.js';
 function requirePermission(permission) {
     return async (request, reply) => {
         const user = request.user;
@@ -77,6 +78,14 @@ export async function recaudoRoutes(app) {
         const b = z.object({ empresaId: z.number().int().positive(), periodo, texto, nombreArchivo: z.string().max(200).nullish(), fechaGiro: fecha, valorGirado: z.number().nonnegative() }).parse(req.body);
         return svc.aplicarLote({ ...b, usuarioId: usuarioId(req) });
     });
+    // Payment reports sent by the companies from their own login
+    app.get('/reportes', read, async (req) => listarReportes(z.object({ periodo }).parse(req.query).periodo));
+    app.post('/reportes/:id/conciliar', aplicar, async (req) => conciliarReporte(id.parse(req.params).id));
+    app.post('/reportes/:id/aplicar', aplicar, async (req) => {
+        const b = z.object({ fechaGiro: fecha, valorGirado: z.number().nonnegative() }).parse(req.body);
+        return aplicarReporte(id.parse(req.params).id, { ...b, usuarioId: usuarioId(req) });
+    });
+    app.post('/reportes/:id/devolver', aplicar, async (req) => devolverReporte(id.parse(req.params).id, motivo.parse(req.body).motivo));
     app.get('/lotes', read, async (req) => svc.listarLotes(z.object({ periodo }).parse(req.query).periodo));
     app.get('/lotes/:id', read, async (req) => svc.getLote(id.parse(req.params).id));
     app.post('/lotes/:id/reversar', aplicar, async (req) => svc.reversarLote(id.parse(req.params).id, motivo.parse(req.body).motivo, usuarioId(req)));

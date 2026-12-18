@@ -4,7 +4,7 @@ import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
 
 export type ModalidadDesembolso = 'EFECTIVO' | 'COMPRA_CARTERA' | 'MIXTO';
-export type TipoSoporte = 'CEDULA_FRENTE' | 'CEDULA_REVERSO' | 'FOTO_ROSTRO' | 'CERTIFICADO_COMPRA_CARTERA';
+export type TipoSoporte = 'CEDULA_FRENTE' | 'CEDULA_REVERSO' | 'FOTO_ROSTRO' | 'CERTIFICADO_COMPRA_CARTERA' | 'CERTIFICADO_BANCARIO';
 
 export type ArchivoBase64 = { nombre: string; mimeType: string; base64: string };
 export type CompraCarteraInput = { entidad: string; valor: number; archivo: ArchivoBase64 };
@@ -173,10 +173,13 @@ export async function assertEtapaAbierta(creditoId: number, match: (key: string)
 
 const IDENTIDAD: TipoSoporte[] = ['CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO'];
 
-/** Required slots without any uploaded file: the three identity files plus one certificate per debt. */
-export function calcularFaltantes(compras: { id: number }[], soportes: { tipo: TipoSoporte; idCompraCartera: number | null }[]) {
+/** Requests filed from this date need the bank certificate; older ones in progress are not blocked by it. */
+const CERTIFICADO_BANCARIO_DESDE = '2026-12-18';
+
+/** Required slots without any uploaded file: identity files, bank certificate (when required) and one certificate per debt. */
+export function calcularFaltantes(compras: { id: number }[], soportes: { tipo: TipoSoporte; idCompraCartera: number | null }[], requiereBancario = false) {
   const faltantes: Array<{ tipo: TipoSoporte; idCompraCartera: number | null }> = [];
-  for (const tipo of IDENTIDAD) {
+  for (const tipo of requiereBancario ? [...IDENTIDAD, 'CERTIFICADO_BANCARIO' as const] : IDENTIDAD) {
     if (!soportes.some((item) => item.tipo === tipo)) faltantes.push({ tipo, idCompraCartera: null });
   }
   for (const compra of compras) {
@@ -199,7 +202,8 @@ export async function countSoportesClientePendientes(client: ClientLike, credito
      from "Creditos"."TBL_CREDITO_SOPORTES_CLIENTE" where id_credito = $1`,
     [creditoId]
   );
-  return soportes.rows.filter((item) => item.estado !== 'APROBADO').length + calcularFaltantes(compras.rows, soportes.rows).length;
+  const credito = await client.query<{ requiere: boolean }>('select fec_radicacion >= $2::date as requiere from "Creditos"."TBL_CREDITOS" where id_credito = $1', [creditoId, CERTIFICADO_BANCARIO_DESDE]);
+  return soportes.rows.filter((item) => item.estado !== 'APROBADO').length + calcularFaltantes(compras.rows, soportes.rows, Boolean(credito.rows[0]?.requiere)).length;
 }
 
 /**
@@ -270,10 +274,10 @@ export async function subirSoporteCliente(
 export async function listSoportesCliente(creditoId: number) {
   await ensureSoportesClienteTables();
   const [credito, compras, soportes] = await Promise.all([
-    pool.query<{ modalidad_desembolso: ModalidadDesembolso; val_compra_cartera: string; val_efectivo: string | null; val_monto_solicitado: string | null }>(
-      `select modalidad_desembolso, val_compra_cartera, val_efectivo, val_monto_solicitado
+    pool.query<{ modalidad_desembolso: ModalidadDesembolso; val_compra_cartera: string; val_efectivo: string | null; val_monto_solicitado: string | null; requiere_bancario: boolean | null }>(
+      `select modalidad_desembolso, val_compra_cartera, val_efectivo, val_monto_solicitado, fec_radicacion >= $2::date as requiere_bancario
        from "Creditos"."TBL_CREDITOS" where id_credito = $1`,
-      [creditoId]
+      [creditoId, CERTIFICADO_BANCARIO_DESDE]
     ),
     pool.query<{ id_compra_cartera: number; entidad: string; valor: string }>(
       `select id_compra_cartera, entidad, valor from "Creditos"."TBL_CREDITO_COMPRAS_CARTERA"
@@ -301,7 +305,7 @@ export async function listSoportesCliente(creditoId: number) {
     valorCompraCartera: Number(row.val_compra_cartera),
     valorEfectivo: row.val_efectivo == null ? Number(row.val_monto_solicitado ?? 0) : Number(row.val_efectivo),
     compras: comprasMapped,
-    faltantes: calcularFaltantes(comprasMapped, soportes.rows.map((item) => ({ tipo: item.tipo, idCompraCartera: item.id_compra_cartera }))),
+    faltantes: calcularFaltantes(comprasMapped, soportes.rows.map((item) => ({ tipo: item.tipo, idCompraCartera: item.id_compra_cartera })), Boolean(row.requiere_bancario)),
     soportes: soportes.rows.map((item) => ({
       id: item.id_soporte,
       idCompraCartera: item.id_compra_cartera,

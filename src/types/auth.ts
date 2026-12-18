@@ -3,6 +3,8 @@ export interface JwtUserPayload {
   username: string;
   roles: string[];
   permissions: string[];
+  /** Set for logins of a payroll company: they can only use /empresa-pagos. */
+  empresaId?: number;
 }
 
 export interface SecurityUserProfile {

@@ -10,9 +10,13 @@ import {
   listEmployeeCatalogs,
   listEmpleadosEmpresa,
   listEmpresas,
+  updateEmpleadoEmpresa,
+  updateEmpleadoEstado,
   updateEmpresa,
   updateEmpresaEstado
 } from './pagadurias.service.js';
+import { crearUsuarioEmpresa, listUsuariosEmpresa } from './usuarios-empresa.js';
+import { getEstadoLicencia } from '../plataforma/plataforma.service.js';
 
 const direccionSchema = z.object({
   idTipoVia: z.coerce.number().int().positive(),
@@ -155,6 +159,33 @@ export async function pagaduriasRoutes(app: FastifyInstance) {
     const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
     const body = parseBody(empleadoSchema, request.body);
     return createEmpleadoEmpresa(params.id, body);
+  });
+
+  const empleadoParams = z.object({ id: z.coerce.number().int().positive(), empleadoId: z.coerce.number().int().positive() });
+  app.put('/:id/empleados/:empleadoId', { preHandler: [app.authenticate, requirePermission('empresas:employees:create')] }, async (request) => {
+    const params = empleadoParams.parse(request.params);
+    return updateEmpleadoEmpresa(params.id, params.empleadoId, empleadoSchema.parse(request.body));
+  });
+
+  app.patch('/:id/empleados/:empleadoId/estado', { preHandler: [app.authenticate, requirePermission('empresas:employees:create')] }, async (request) => {
+    const params = empleadoParams.parse(request.params);
+    return updateEmpleadoEstado(params.id, params.empleadoId, z.object({ activo: z.boolean() }).parse(request.body).activo);
+  });
+
+  // Logins for the company itself: they only reach /empresa-pagos.
+  app.get('/:id/usuarios', { preHandler: [app.authenticate, requirePermission('usuarios:create')] }, async (request) =>
+    listUsuariosEmpresa(z.object({ id: z.coerce.number().int().positive() }).parse(request.params).id));
+
+  app.post('/:id/usuarios', { preHandler: [app.authenticate, requirePermission('usuarios:create')] }, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const body = z.object({
+      nombreCompleto: z.string().trim().min(3).max(150), nombreUsuario: z.string().trim().min(3).max(80), correo: z.string().trim().email(),
+      telefono: z.string().trim().min(5).max(30), idTipoIdentificacion: z.coerce.number().int().positive(), identificacion: z.string().trim().min(4).max(30),
+      contrasena: z.string().min(8)
+    }).parse(request.body);
+    const licencia = await getEstadoLicencia();
+    if (licencia.cupoLleno) return reply.code(409).send({ message: `La licencia permite ${licencia.maxUsuarios} usuarios activos y ya hay ${licencia.usuariosActivos}.` });
+    return crearUsuarioEmpresa(params.id, body);
   });
 
   app.post('/:id/empleados/carga-masiva', { preHandler: [app.authenticate, requirePermission('empresas:employees:bulk-create')] }, async (request) => {

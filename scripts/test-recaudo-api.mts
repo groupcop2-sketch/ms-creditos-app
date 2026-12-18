@@ -20,7 +20,7 @@ const post = async (path: string, body: unknown, perms = todos) =>
 // Schema and permissions exist.
 const tablas = await pool.query(`select table_name from information_schema.tables where table_schema = 'Creditos' and table_name like 'TBL_RECAUDO%' or table_name like 'TBL_CUENTA%COBRO%' order by 1`);
 console.log('tablas:', tablas.rows.map((r) => r.table_name).join(', '));
-assert.equal(tablas.rows.length, 7);
+assert.equal(tablas.rows.length, 8);
 const permisos = await pool.query(`select p.v_nom_permiso, array_agg(distinct r.v_nom_rol) roles from "Creditos"."TBL_PERMISOS" p
   left join "Creditos"."TBL_ROL_SUBMODULO_PERMISO" rsp on rsp.id_permiso = p.id_permiso left join "Creditos"."TBL_ROLES" r on r.id_rol = rsp.id_rol
   where p.v_nom_permiso like 'recaudo:%' group by 1 order by 1`).catch(async () => pool.query(`select v_nom_permiso from "Creditos"."TBL_PERMISOS" where v_nom_permiso like 'recaudo:%'`));

@@ -27,6 +27,7 @@ import {
   updateUser
 } from './security.service.js';
 import type { JwtUserPayload } from '../../types/auth.js';
+import { empresaDeUsuario } from '../pagadurias/usuarios-empresa.js';
 import { assertGestionSuperAdmin, getEstadoLicencia, PERMISO_SUPERADMIN } from '../plataforma/plataforma.service.js';
 
 const loginSchema = z.object({
@@ -115,16 +116,18 @@ export async function securityRoutes(app: FastifyInstance) {
     if (!licencia.vigente && !user.permissions.includes(PERMISO_SUPERADMIN)) {
       return reply.code(403).send({ message: `${licencia.motivo}. Contacta al proveedor del software.` });
     }
+    const empresa = await empresaDeUsuario(user.id);
     const token = await reply.jwtSign({
       sub: String(user.id),
       username: user.username,
       roles: user.roles,
-      permissions: user.permissions
+      permissions: user.permissions,
+      ...(empresa ? { empresaId: empresa.id } : {})
     });
 
     return {
       token,
-      user
+      user: { ...user, empresa }
     };
   });
 

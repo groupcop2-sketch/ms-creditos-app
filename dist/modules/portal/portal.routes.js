@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { SecurityError } from '../security/security.service.js';
-import { confirmPortalEmail, completePortalLaborProfile, crearSolicitudPortalCredito, listSoportesPortal, responderPropuestaPortal, subirSoportePortal, getPortalClientById, listPortalCatalogs, listPortalCreditos, listPortalProductosCredito, loginPortalClient, requestPortalPasswordReset, registerPortalClient, resetPortalPassword, simularPortalCredito, simularPortalCreditoPublico } from './portal.service.js';
+import { changePortalPassword, confirmPortalEmail, completePortalLaborProfile, crearSolicitudPortalCredito, listSoportesPortal, responderPropuestaPortal, subirSoportePortal, getPortalClientById, listPortalCatalogs, listPortalCreditos, listPortalProductosCredito, loginPortalClient, requestPortalPasswordReset, registerPortalClient, resetPortalPassword, simularPortalCredito, simularPortalCreditoPublico } from './portal.service.js';
 const registerSchema = z.object({
     identificacion: z.string().trim().min(4),
     primerNombre: z.string().trim().min(1),
@@ -57,7 +57,9 @@ const solicitudPortalSchema = creditoPortalSchema.extend({
         archivo: z.object({ nombre: z.string().min(1).max(240), mimeType: z.string().min(3).max(120), base64: z.string().min(10) })
     }))
         .max(5)
-        .default([])
+        .default([]),
+    // Optional here: a request without it keeps the document as missing and Validación documental cannot close.
+    certificadoBancario: z.object({ nombre: z.string().min(1).max(240), mimeType: z.string().min(3).max(120), base64: z.string().min(10) }).nullish()
 });
 const simulacionPublicaSchema = z.object({
     idProductoCredito: z.coerce.number().int().positive(),
@@ -111,6 +113,11 @@ export async function portalRoutes(app) {
         const user = request.user;
         return getPortalClientById(user.clienteId);
     });
+    app.post('/cambiar-password', { preHandler: [authenticatePortal] }, async (request) => {
+        const user = request.user;
+        const body = z.object({ actual: z.string().min(1), nueva: z.string().min(8, 'La nueva contraseña debe tener mínimo 8 caracteres') }).parse(request.body);
+        return changePortalPassword(user.clienteId, body.actual, body.nueva);
+    });
     app.put('/perfil-laboral', { preHandler: [authenticatePortal] }, async (request) => {
         const user = request.user;
         const body = laborProfileSchema.parse(request.body);
@@ -143,7 +150,7 @@ export async function portalRoutes(app) {
         const user = request.user;
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         const body = z.object({
-            tipo: z.enum(['CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO', 'CERTIFICADO_COMPRA_CARTERA']),
+            tipo: z.enum(['CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO', 'CERTIFICADO_COMPRA_CARTERA', 'CERTIFICADO_BANCARIO']),
             idCompraCartera: z.coerce.number().int().positive().nullish(),
             archivo: z.object({ nombre: z.string().min(1).max(240), mimeType: z.string().min(3).max(120), base64: z.string().min(10) })
         }).parse(request.body);

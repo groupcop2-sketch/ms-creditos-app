@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { JwtUserPayload } from '../../types/auth.js';
 import {
-  ensurePlataforma, getBranding, getConfigPlataforma, getLogo, guardarConfigPlataforma, guardarLogo, PERMISO_SUPERADMIN
+  ensurePlataforma, getBanner, getBranding, getConfigPlataforma, getLogo, guardarConfigPlataforma, guardarLogo, guardarMarca, PERMISO_MARCA, PERMISO_SUPERADMIN
 } from './plataforma.service.js';
 
 const fecha = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullish().or(z.literal('').transform(() => null));
@@ -34,6 +34,17 @@ async function requireSuperAdmin(request: FastifyRequest, reply: FastifyReply) {
   }
 }
 
+async function requireMarca(request: FastifyRequest, reply: FastifyReply) {
+  const permisos = (request.user as JwtUserPayload | undefined)?.permissions;
+  if (!permisos?.includes(PERMISO_MARCA) && !permisos?.includes(PERMISO_SUPERADMIN)) {
+    return reply.code(403).send({ message: 'Tu rol no tiene permiso para cambiar la marca de la empresa' });
+  }
+}
+
+const imagen = z.object({ mimeType: z.string(), base64: z.string().min(10) }).nullable();
+const marcaSchema = configSchema.pick({ nombreComercial: true, colorPrimario: true, colorAcento: true })
+  .extend({ logo: imagen.optional(), banner: imagen.optional() });
+
 const usuarioId = (request: FastifyRequest) => {
   const sub = (request.user as JwtUserPayload | undefined)?.sub;
   return sub ? Number(sub) : null;
@@ -45,15 +56,20 @@ export async function plataformaRoutes(app: FastifyInstance) {
   // Public: login screens and the client portal read the brand before anyone signs in.
   app.get('/branding', async () => getBranding());
 
-  app.get('/logo', async (_request, reply) => {
-    const logo = await getLogo();
-    if (!logo) return reply.code(404).send({ message: 'Sin logo' });
-    return reply
-      .header('Content-Type', logo.mime)
-      .header('Cache-Control', 'public, max-age=86400')
-      .header('X-Content-Type-Options', 'nosniff')
-      .send(logo.contenido);
-  });
+  for (const [ruta, leer] of [['/logo', getLogo], ['/banner', getBanner]] as const) {
+    app.get(ruta, async (_request, reply) => {
+      const img = await leer();
+      if (!img) return reply.code(404).send({ message: 'Sin imagen' });
+      return reply
+        .header('Content-Type', img.mime)
+        .header('Cache-Control', 'public, max-age=86400')
+        .header('X-Content-Type-Options', 'nosniff')
+        .send(img.contenido);
+    });
+  }
+
+  app.put('/marca', { preHandler: [app.authenticate, requireMarca] }, async (request) =>
+    guardarMarca(marcaSchema.parse(request.body), usuarioId(request)));
 
   app.get('/config', { preHandler: [app.authenticate, requireSuperAdmin] }, async () => getConfigPlataforma());
 

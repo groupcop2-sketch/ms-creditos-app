@@ -6,7 +6,8 @@ export const TIPO_SOPORTE_LABEL: Record<string, string> = {
   CEDULA_FRENTE: 'Foto de la cédula (frente)',
   CEDULA_REVERSO: 'Foto de la cédula (reverso)',
   FOTO_ROSTRO: 'Foto del rostro (selfie)',
-  CERTIFICADO_COMPRA_CARTERA: 'Certificado de compra de cartera'
+  CERTIFICADO_COMPRA_CARTERA: 'Certificado de compra de cartera',
+  CERTIFICADO_BANCARIO: 'Certificado bancario'
 };
 
 const esc = (v: string) => v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));

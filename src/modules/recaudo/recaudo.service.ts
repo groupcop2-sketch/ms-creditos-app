@@ -24,7 +24,7 @@ function assertPeriodo(periodo: string) {
   if (!PERIODO.test(periodo)) throw new SecurityError('El periodo debe tener formato AAAA-MM', 400);
 }
 
-async function tx<T>(run: (client: ClientLike) => Promise<T>) {
+export async function tx<T>(run: (client: ClientLike) => Promise<T>) {
   const client = await pool.connect();
   try {
     await client.query('begin');
@@ -39,7 +39,7 @@ async function tx<T>(run: (client: ClientLike) => Promise<T>) {
   }
 }
 
-async function assertPeriodoAbierto(periodo: string, client: Db = pool) {
+export async function assertPeriodoAbierto(periodo: string, client: Db = pool) {
   const r = await client.query<{ estado: string }>('select estado from "Creditos"."TBL_RECAUDO_CIERRES" where periodo = $1', [periodo]);
   if (r.rows[0]?.estado === 'CERRADO') throw new SecurityError(`${nombrePeriodo(periodo)} está cerrado. Reábrelo en Cierre del mes para hacer cambios.`, 409);
 }
@@ -354,16 +354,17 @@ export async function guardarPlantilla(empresaId: number, p: PlantillaArchivo & 
 
 /* ---------- Payment files (batches) ---------- */
 
-async function cuentaVigente(client: Db, empresaId: number, periodo: string) {
+export async function cuentaVigente(client: Db, empresaId: number, periodo: string) {
   const r = await client.query<CuentaRow>(
     `select *, ${DATE_COLS} from "Creditos"."TBL_CUENTAS_COBRO" where id_empresa = $1 and periodo = $2 and estado <> 'ANULADA'`, [empresaId, periodo]);
   if (!r.rowCount) throw new SecurityError(`Primero genera la cuenta de cobro de ${nombrePeriodo(periodo)} para esta empresa`, 409);
   return r.rows[0];
 }
 
-async function prepararConciliacion(client: Db, empresaId: number, periodo: string, texto: string) {
+/** `formato`: overrides the company's file template (reports sent from the company's own login use the NOMIA format). */
+export async function prepararConciliacion(client: Db, empresaId: number, periodo: string, texto: string, formato?: PlantillaArchivo) {
   assertPeriodo(periodo);
-  const plantilla = await getPlantilla(empresaId);
+  const plantilla = formato ?? await getPlantilla(empresaId);
   if (!plantilla) throw new SecurityError('La empresa no tiene formato de archivo configurado. Configúralo en Formatos por empresa.', 409);
   const cuenta = await cuentaVigente(client, empresaId, periodo);
   const det = await client.query<{ id_credito: number; consecutivo_credito: string; identificacion: string; nombre: string; total: string }>(
@@ -385,7 +386,7 @@ async function prepararConciliacion(client: Db, empresaId: number, periodo: stri
   };
 }
 
-const vistaConciliacion = (c: Awaited<ReturnType<typeof prepararConciliacion>>) => ({
+export const vistaConciliacion = (c: Awaited<ReturnType<typeof prepararConciliacion>>) => ({
   cuenta: mapCuenta(c.cuenta), encabezados: c.parsed.encabezados, errores: c.parsed.errores, items: c.items.map(({ datos: _d, ...i }) => i), totales: c.totales
 });
 
@@ -397,12 +398,16 @@ export async function conciliarArchivo(input: { empresaId: number; periodo: stri
   return { ...vistaConciliacion(c), loteExistente: previo.rows[0]?.id_lote ?? null };
 }
 
-export async function aplicarLote(input: { empresaId: number; periodo: string; texto: string; nombreArchivo?: string | null; fechaGiro: string; valorGirado: number; usuarioId: number | null }) {
+export async function aplicarLote(input: { empresaId: number; periodo: string; texto: string; nombreArchivo?: string | null; fechaGiro: string; valorGirado: number; usuarioId: number | null; reporte?: { id: number; formato: PlantillaArchivo } }) {
   await ensureRecaudo();
   const id = await tx(async (client) => {
     await assertPeriodoAbierto(input.periodo, client);
     await client.query('select id_empresa from "Creditos"."TBL_EMPRESAS" where id_empresa = $1 for update', [input.empresaId]);
-    const c = await prepararConciliacion(client, input.empresaId, input.periodo, input.texto);
+    if (input.reporte) {
+      const r = await client.query(`update "Creditos"."TBL_RECAUDO_REPORTES" set estado = 'APLICADO' where id_reporte = $1 and estado = 'ENVIADO'`, [input.reporte.id]);
+      if (!r.rowCount) throw new SecurityError('La empresa reemplazó este reporte o ya fue gestionado. Actualiza la pantalla.', 409);
+    }
+    const c = await prepararConciliacion(client, input.empresaId, input.periodo, input.texto, input.reporte?.formato);
     if (c.parsed.errores.length) throw new SecurityError(`El archivo tiene ${c.parsed.errores.length} filas que no se pudieron leer. Corrígelas antes de aplicar.`, 409);
     if (round(input.valorGirado) !== c.totales.totalArchivo) {
       throw new SecurityError(`El archivo suma $${c.totales.totalArchivo.toLocaleString('es-CO')} y el giro registrado es $${round(input.valorGirado).toLocaleString('es-CO')}. Deben coincidir.`, 409);
@@ -420,6 +425,7 @@ export async function aplicarLote(input: { empresaId: number; periodo: string; t
         input.fechaGiro, round(input.valorGirado), c.totales.totalArchivo, c.parsed.filas.length, input.usuarioId]
     );
     const idLote = lote.rows[0].id_lote;
+    if (input.reporte) await client.query('update "Creditos"."TBL_RECAUDO_REPORTES" set id_lote = $2 where id_reporte = $1', [input.reporte.id, idLote]);
     let aplicado = 0, pagos = 0;
     for (const item of c.items) {
       let pagoId: number | null = null;

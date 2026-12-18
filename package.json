@@ -14,6 +14,7 @@
     "test:parametros": "node --import tsx --test scripts/test-parametros-financieros.mjs",
     "test:certificados": "node --import tsx --test scripts/test-certificados.mjs",
     "test:propuestas": "node --import tsx --test scripts/test-propuesta-condiciones.mjs",
+    "test:empresa-pagos": "tsx --env-file=.env scripts/test-empresa-pagos.mts",
     "test:traslados": "tsx --env-file=.env scripts/test-traslados.mts",
     "test:reporte": "node --import tsx --test scripts/test-reporte-creditos.mjs"
   },

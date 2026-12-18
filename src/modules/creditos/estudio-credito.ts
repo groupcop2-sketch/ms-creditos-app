@@ -9,6 +9,8 @@ export type VariablesEstudio = {
   salario?: number;
   aportesLey?: number;
   deduccionesNomina?: number;
+  /** Payslip deductions, one by one. When sent, deduccionesNomina is their sum. */
+  deduccionesItems?: Array<{ concepto: string; valor: number }>;
   // Libre inversión
   ingresosDemostrables?: number;
   obligacionesCentrales?: number;
@@ -54,6 +56,11 @@ export function calcularEstudio(tipo: TipoEstudio, variables: VariablesEstudio, 
     disponible: round2(disponible),
     cuotaMaxima: round2((Math.max(0, disponible) * porcentaje) / 100)
   };
+}
+
+/** The total always comes from the items when there are any: the browser's sum is never trusted. */
+export function totalizarDeducciones(v: VariablesEstudio): VariablesEstudio {
+  return v.deduccionesItems?.length ? { ...v, deduccionesNomina: round2(v.deduccionesItems.reduce((s, i) => s + i.valor, 0)) } : v;
 }
 
 let estudiosTablaLista = false;
@@ -147,7 +154,8 @@ export async function registrarEstudioCredito(
 
   const porcentaje = input.porcentaje ?? PORCENTAJE_ESTUDIO_DEFECTO;
   // Recalculated here: the server never trusts totals sent by the browser.
-  const resultado = calcularEstudio(input.tipo, input.variables, porcentaje);
+  const variables = totalizarDeducciones(input.variables);
+  const resultado = calcularEstudio(input.tipo, variables, porcentaje);
   const cuotaSolicitada = toNumberOrNull(credito.rows[0].val_cuota_estimada);
   const viable = cuotaSolicitada == null ? resultado.cuotaMaxima > 0 : cuotaSolicitada <= resultado.cuotaMaxima;
 
@@ -159,7 +167,7 @@ export async function registrarEstudioCredito(
     [
       creditoId,
       input.tipo,
-      JSON.stringify(input.variables),
+      JSON.stringify(variables),
       porcentaje,
       resultado.netoBase,
       resultado.minimoVariable,

@@ -16,6 +16,12 @@ export async function registerAuthPlugin(app: FastifyInstance) {
     } catch {
       return reply.code(401).send({ message: 'No autorizado' });
     }
+    // Client-portal tokens and payroll-company logins are signed with the same key: keep both out of the admin API.
+    const user = request.user as { portal?: boolean; empresaId?: number };
+    if (user.portal) return reply.code(401).send({ message: 'No autorizado' });
+    if (user.empresaId && !request.routeOptions.url?.startsWith('/api/v1/empresa-pagos/')) {
+      return reply.code(403).send({ message: 'Tu usuario solo tiene acceso al reporte de pagos de tu empresa' });
+    }
   });
 }
 
