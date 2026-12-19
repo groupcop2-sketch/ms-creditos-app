@@ -1,6 +1,7 @@
 import type { ClientLike } from '../../lib/db.js';
 import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
+import { ensureUsuariosVendedor } from './usuarios-vendedor.js';
 
 interface CatalogRow {
   id: number;
@@ -121,6 +122,7 @@ interface ComercialRow {
   tipo_cuenta: string | null;
   v_num_cuenta: string | null;
   estado: string | null;
+  usuario: string | null;
 }
 
 function normalizeText(value: string) {
@@ -164,7 +166,7 @@ async function getInactiveStateId(client: ClientLike) {
   return created.rows[0].id_estado;
 }
 
-async function ensureAsesoresTables(client: ClientLike) {
+async function prepararTablas(client: ClientLike) {
   await client.query(`
     create table if not exists "Creditos"."TBL_ROLES_VENDEDOR" (
       id_rol_vendedor serial primary key,
@@ -216,8 +218,41 @@ async function ensureAsesoresTables(client: ClientLike) {
   await client.query(`
     alter table "Creditos"."TBL_ASESORES"
       add column if not exists tipo_comision varchar(20) not null default 'PORCENTAJE',
-      add column if not exists valor_comision numeric(18,4) not null default 0
+      add column if not exists valor_comision numeric(18,4) not null default 0,
+      add column if not exists id_financiera integer null references "Creditos"."TBL_FINANCIERA"(id_financiera)
   `);
+  // Credits reference TBL_COMERCIALES: it is the only seller table. Sellers once saved in TBL_ASESORES are copied over.
+  await client.query(`
+    alter table "Creditos"."TBL_COMERCIALES"
+      add column if not exists tipo_comision varchar(20) null,
+      add column if not exists valor_comision numeric(18,4) null
+  `);
+  await client.query(`
+    insert into "Creditos"."TBL_COMERCIALES" (
+      id_financiera, id_libranzera, v_identificacion, v_primer_nombre, v_seg_nombre, v_primer_apell, v_seg_apell, v_nombre_completo, fec_nacimiento,
+      v_telefono, v_correo, v_codigo_vendedor, id_tip_identificacion, id_rol_vendedor, id_formula_comercial, tipo_comision, valor_comision,
+      v_direccion, id_ciudad, id_banco, id_tipo_cuenta, v_num_cuenta, id_estado, fec_creacion)
+    select id_financiera, id_libranzera, v_identificacion, v_primer_nombre, v_seg_nombre, v_primer_apell, v_seg_apell, v_nombre_completo, fec_nacimiento,
+      v_telefono, v_correo, v_codigo_vendedor, id_tip_identificacion, id_rol_vendedor, id_formula_comercial, tipo_comision, valor_comision,
+      v_direccion, id_ciudad, id_banco, id_tipo_cuenta, v_num_cuenta, id_estado, fec_creacion
+    from "Creditos"."TBL_ASESORES" a
+    where not exists (select 1 from "Creditos"."TBL_COMERCIALES" c where c.v_identificacion = a.v_identificacion)
+    on conflict do nothing
+  `);
+}
+
+let listo: Promise<void> | null = null;
+function ensureAsesoresTables(client: ClientLike) {
+  listo ??= prepararTablas(client).then(ensureUsuariosVendedor).catch((err) => { listo = null; throw err; });
+  return listo;
+}
+
+/** Same seller twice would break codes in the portal, which are looked up without the company. */
+async function assertVendedorUnico(client: ClientLike, input: CreateComercialInput, exceptoId: number) {
+  const r = await client.query(
+    `select 1 from "Creditos"."TBL_COMERCIALES" where (v_identificacion = $1 or upper(v_codigo_vendedor) = upper($2)) and id_comercial <> $3 limit 1`,
+    [normalizeText(input.identificacion), normalizeText(input.codigoVendedor), exceptoId]);
+  if (r.rowCount) throw new SecurityError('Ya existe un vendedor con esa identificación o ese código', 409);
 }
 
 function fullName(input: CreateComercialInput) {
@@ -278,17 +313,15 @@ function mapComercial(row: ComercialRow) {
     banco: row.banco,
     tipoCuenta: row.tipo_cuenta,
     numeroCuenta: row.v_num_cuenta,
-    estado: row.estado
+    estado: row.estado,
+    usuario: row.usuario
   };
 }
 
 const libranzeraSelect = `
   select l.*, est.v_descripcion as estado, c.v_nom_ciudad as camara_ciudad,
     b.des_banco as banco, tc.des_tipo_cuenta as tipo_cuenta, lc.v_num_cuenta,
-    (
-      coalesce((select count(*)::int from "Creditos"."TBL_ASESORES" a where a.id_libranzera = l.id_libranzera), 0)
-      + coalesce((select count(*)::int from "Creditos"."TBL_COMERCIALES" co where co.id_libranzera = l.id_libranzera), 0)
-    ) as vendedores
+    (select count(*)::int from "Creditos"."TBL_COMERCIALES" co where co.id_libranzera = l.id_libranzera) as vendedores
   from "Creditos"."TBL_LIBRANZERAS" l
   left join "Creditos"."TBL_ESTADOS" est on est.id_estado = l.id_estado
   left join "Creditos"."TBL_CIUDADES" c on c.id_ciudad = l.camara_id_ciudad
@@ -310,22 +343,8 @@ const comercialSelect = `
     ti.v_sigla_identificacion as tipo_identificacion,
     rv.des_rol_vendedor as rol_vendedor, fc.des_formula as formula_comercial,
     ci.v_nom_ciudad as ciudad, b.des_banco as banco, tc.des_tipo_cuenta as tipo_cuenta,
-    est.v_descripcion as estado
-  from (
-    select id_asesor as id_comercial, id_financiera, id_libranzera, v_identificacion, v_primer_nombre, v_seg_nombre,
-      v_primer_apell, v_seg_apell, v_nombre_completo, fec_nacimiento, v_telefono, v_correo,
-      v_codigo_vendedor, id_tip_identificacion, id_rol_vendedor, id_formula_comercial,
-      tipo_comision, valor_comision, v_direccion, id_ciudad, id_banco, id_tipo_cuenta,
-      v_num_cuenta, id_estado
-    from "Creditos"."TBL_ASESORES"
-    union all
-    select id_comercial, id_financiera, id_libranzera, v_identificacion, v_primer_nombre, v_seg_nombre,
-      v_primer_apell, v_seg_apell, v_nombre_completo, fec_nacimiento, v_telefono, v_correo,
-      v_codigo_vendedor, id_tip_identificacion, id_rol_vendedor, id_formula_comercial,
-      null::varchar as tipo_comision, null::numeric as valor_comision,
-      v_direccion, id_ciudad, id_banco, id_tipo_cuenta, v_num_cuenta, id_estado
-    from "Creditos"."TBL_COMERCIALES"
-  ) co
+    est.v_descripcion as estado, u.v_nom_usuario as usuario
+  from "Creditos"."TBL_COMERCIALES" co
   left join "Creditos"."TBL_FINANCIERA" fin on fin.id_financiera = co.id_financiera
   left join "Creditos"."TBL_LIBRANZERAS" l on (l.id_libranzera = co.id_libranzera or (co.id_libranzera is null and l.id_libranzera = fin.id_libranzera))
   inner join "Creditos"."TBL_TIP_IDENTIFICACIONES" ti on ti.id_tip_identificacion = co.id_tip_identificacion
@@ -335,6 +354,8 @@ const comercialSelect = `
   left join "Creditos"."TBL_BANCOS" b on b.id_banco = co.id_banco
   left join "Creditos"."TBL_TIPO_CUENTAS" tc on tc.id_tipo_cuenta = co.id_tipo_cuenta
   left join "Creditos"."TBL_ESTADOS" est on est.id_estado = co.id_estado
+  left join "Creditos"."TBL_USUARIO_COMERCIAL" uc on uc.id_comercial = co.id_comercial
+  left join "Creditos"."TBL_USUARIOS" u on u.id_usuario = uc.id_usuario
 `;
 
 export async function listComercialesCatalogs() {
@@ -445,6 +466,7 @@ export async function listComerciales() {
 export async function createComercial(input: CreateComercialInput) {
   return withClient(async (client) => {
     await ensureAsesoresTables(client);
+    await assertVendedorUnico(client, input, 0);
 
     let idFinanciera = input.idFinanciera ?? null;
     let idLibranzera = input.idLibranzera ?? null;
@@ -480,7 +502,7 @@ export async function createComercial(input: CreateComercialInput) {
 
     const stateId = input.idEstado ?? await getActiveStateId(client);
     const created = await client.query<{ id_comercial: number }>(
-      `insert into "Creditos"."TBL_ASESORES" (
+      `insert into "Creditos"."TBL_COMERCIALES" (
         id_financiera, id_libranzera, v_identificacion, v_primer_nombre, v_seg_nombre, v_primer_apell, v_seg_apell,
         v_nombre_completo, fec_nacimiento, v_telefono, v_correo, v_codigo_vendedor,
         id_tip_identificacion, id_rol_vendedor, id_formula_comercial, tipo_comision, valor_comision, v_direccion, id_ciudad,
@@ -490,7 +512,7 @@ export async function createComercial(input: CreateComercialInput) {
         $8, $9, $10, $11, $12,
         $13, $14, $15, $16, $17, $18, $19,
         $20, $21, $22, $23
-      ) returning id_asesor as id_comercial`,
+      ) returning id_comercial`,
       [
         idFinanciera,
         idLibranzera,
@@ -526,13 +548,9 @@ export async function createComercial(input: CreateComercialInput) {
 export async function updateComercial(comercialId: number, input: UpdateComercialInput) {
   return withClient(async (client) => {
     await ensureAsesoresTables(client);
-    const exists = await client.query<{ id_asesor: number }>(
-      'select id_asesor from "Creditos"."TBL_ASESORES" where id_asesor = $1 limit 1',
-      [comercialId]
-    );
-    if (!exists.rowCount) {
-      throw new SecurityError('Este asesor no existe en TBL_ASESORES o es un registro antiguo no editable desde esta pantalla', 404);
-    }
+    const exists = await client.query('select 1 from "Creditos"."TBL_COMERCIALES" where id_comercial = $1', [comercialId]);
+    if (!exists.rowCount) throw new SecurityError('Vendedor no encontrado', 404);
+    await assertVendedorUnico(client, input, comercialId);
 
     let idFinanciera = input.idFinanciera ?? null;
     let idLibranzera = input.idLibranzera ?? null;
@@ -556,7 +574,7 @@ export async function updateComercial(comercialId: number, input: UpdateComercia
     }
 
     await client.query(
-      `update "Creditos"."TBL_ASESORES"
+      `update "Creditos"."TBL_COMERCIALES"
        set id_financiera = coalesce($2, id_financiera),
            id_libranzera = coalesce($3, id_libranzera),
            v_identificacion = $4,
@@ -580,7 +598,7 @@ export async function updateComercial(comercialId: number, input: UpdateComercia
            id_tipo_cuenta = $22,
            v_num_cuenta = $23,
            fec_actualizacion = now()
-       where id_asesor = $1`,
+       where id_comercial = $1`,
       [
         comercialId,
         idFinanciera,
@@ -617,16 +635,13 @@ export async function updateComercialEstado(comercialId: number, activo: boolean
   return withClient(async (client) => {
     await ensureAsesoresTables(client);
     const stateId = activo ? await getActiveStateId(client) : await getInactiveStateId(client);
-    const updated = await client.query<{ id_asesor: number }>(
-      `update "Creditos"."TBL_ASESORES"
+    const updated = await client.query(
+      `update "Creditos"."TBL_COMERCIALES"
        set id_estado = $2, fec_actualizacion = now()
-       where id_asesor = $1
-       returning id_asesor`,
+       where id_comercial = $1`,
       [comercialId, stateId]
     );
-    if (!updated.rowCount) {
-      throw new SecurityError('Este asesor no existe en TBL_ASESORES o es un registro antiguo no editable desde esta pantalla', 404);
-    }
+    if (!updated.rowCount) throw new SecurityError('Vendedor no encontrado', 404);
     const result = await client.query<ComercialRow>(`${comercialSelect} where co.id_comercial = $1`, [comercialId]);
     return mapComercial(result.rows[0]);
   });

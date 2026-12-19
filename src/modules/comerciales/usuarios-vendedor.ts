@@ -1,0 +1,94 @@
+import { pool } from '../../lib/db.js';
+import { estadoSolicitudDe, type EstadoGrupo } from '../creditos/creditos.service.js';
+import { createUser, SecurityError } from '../security/security.service.js';
+
+/** Logins that belong to a seller. Being linked here limits the user to /vendedor, whatever roles they have. */
+let lista: Promise<void> | null = null;
+export function ensureUsuariosVendedor() {
+  lista ??= pool.query(`
+    create table if not exists "Creditos"."TBL_USUARIO_COMERCIAL" (
+      id_usuario integer primary key references "Creditos"."TBL_USUARIOS"(id_usuario) on delete cascade,
+      id_comercial integer not null unique references "Creditos"."TBL_COMERCIALES"(id_comercial) on delete cascade,
+      fec_creacion timestamp without time zone not null default now()
+    )`).then(() => undefined).catch((err) => { lista = null; throw err; });
+  return lista;
+}
+
+export async function vendedorDeUsuario(usuarioId: number) {
+  await ensureUsuariosVendedor();
+  const r = await pool.query<{ id: number; nombre: string; activo: boolean }>(
+    `select co.id_comercial as id, co.v_nombre_completo as nombre, lower(coalesce(e.v_descripcion, 'activo')) = 'activo' as activo
+     from "Creditos"."TBL_USUARIO_COMERCIAL" uc
+     inner join "Creditos"."TBL_COMERCIALES" co on co.id_comercial = uc.id_comercial
+     left join "Creditos"."TBL_ESTADOS" e on e.id_estado = co.id_estado
+     where uc.id_usuario = $1`, [usuarioId]);
+  return r.rows[0] ?? null;
+}
+
+/** Login for an existing seller; personal data comes from the seller record. */
+export async function crearUsuarioVendedor(comercialId: number, input: { nombreUsuario: string; contrasena: string }) {
+  await ensureUsuariosVendedor();
+  const r = await pool.query<{
+    v_primer_nombre: string; v_seg_nombre: string | null; v_primer_apell: string; v_seg_apell: string | null; v_nombre_completo: string;
+    v_correo: string; v_telefono: string; v_identificacion: string; id_tip_identificacion: number; usuario: number | null;
+  }>(
+    `select co.*, uc.id_usuario as usuario from "Creditos"."TBL_COMERCIALES" co
+     left join "Creditos"."TBL_USUARIO_COMERCIAL" uc on uc.id_comercial = co.id_comercial where co.id_comercial = $1`, [comercialId]);
+  const c = r.rows[0];
+  if (!c) throw new SecurityError('Vendedor no encontrado', 404);
+  if (c.usuario) throw new SecurityError('Este vendedor ya tiene usuario', 409);
+  const user = await createUser({
+    ...input, primerNombre: c.v_primer_nombre, segundoNombre: c.v_seg_nombre, primerApellido: c.v_primer_apell, segundoApellido: c.v_seg_apell,
+    nombreCompleto: c.v_nombre_completo, correo: c.v_correo, telefono: c.v_telefono, identificacion: c.v_identificacion, idTipoIdentificacion: c.id_tip_identificacion
+  });
+  try {
+    await pool.query('insert into "Creditos"."TBL_USUARIO_COMERCIAL" (id_usuario, id_comercial) values ($1, $2)', [user.id, comercialId]);
+  } catch (err) {
+    // Without the link it would be an internal user: never leave it behind.
+    await pool.query('delete from "Creditos"."TBL_USUARIOS" where id_usuario = $1', [user.id]);
+    throw err;
+  }
+  return { id: user.id, usuario: user.username };
+}
+
+const GRUPOS: Array<[EstadoGrupo, string]> = [
+  ['PROCESO', 'En proceso'], ['APROBADA', 'Aprobados'], ['DESEMBOLSADA', 'Desembolsados'], ['PAGADA', 'Pagados'], ['RECHAZADA', 'Rechazados']
+];
+
+/** What a seller sees of their own credits: progress only, no documents, study or bank data. */
+export async function creditosDeVendedor(usuarioId: number) {
+  // Read from the DB on every request, so deactivating the seller cuts access at once.
+  const vendedor = await vendedorDeUsuario(usuarioId);
+  if (!vendedor?.activo) throw new SecurityError('Tu acceso de vendedor está inactivo. Comunícate con la financiera.', 403);
+  const r = await pool.query<{
+    id_credito: number; consecutivo: string; cliente: string; identificacion: string; empresa: string | null; producto: string; monto: string; plazo: number;
+    fecha: Date; estado: string | null; etapa: string | null; aprobadas: number; total: number;
+  }>(
+    `select c.id_credito, c.consecutivo, c.v_nombre_cliente as cliente, c.v_identificacion_cliente as identificacion, em.v_razon_social as empresa, p.nombre as producto,
+       c.val_monto_solicitado as monto, c.num_plazo as plazo, c.fec_radicacion as fecha, c.v_estado_solicitud as estado, et.etapa, et.aprobadas, et.total
+     from "Creditos"."TBL_CREDITOS" c
+     inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
+     left join "Creditos"."TBL_EMPRESAS" em on em.id_empresa = c.id_empresa
+     cross join lateral (
+       select count(*)::int as total, (count(*) filter (where ce.estado_etapa = 'APROBADA'))::int as aprobadas,
+         (array_agg(e.des_etapa order by ce.orden) filter (where ce.estado_etapa not in ('APROBADA', 'RECHAZADA')))[1] as etapa
+       from "Creditos"."TBL_CREDITO_ETAPAS" ce
+       inner join "Creditos"."TBL_ETAPAS_CREDITO" e on e.id_etapa_credito = ce.id_etapa_credito
+       where ce.id_credito = c.id_credito
+     ) et
+     where c.id_comercial = $1
+     order by c.fec_radicacion desc, c.id_credito desc`, [vendedor.id]);
+  const creditos = r.rows.map((c) => {
+    const estado = estadoSolicitudDe(c.estado);
+    return {
+      id: c.id_credito, consecutivo: c.consecutivo, cliente: c.cliente, identificacion: c.identificacion, empresa: c.empresa, producto: c.producto,
+      monto: Number(c.monto), plazo: c.plazo, fecha: c.fecha, ...estado,
+      // Stages only matter while the credit is still moving.
+      etapa: estado.estadoGrupo === 'PROCESO' && c.etapa ? { nombre: c.etapa, aprobadas: c.aprobadas, total: c.total } : null
+    };
+  });
+  return {
+    vendedor: vendedor.nombre, creditos,
+    grupos: GRUPOS.map(([grupo, nombre]) => ({ grupo, nombre, total: creditos.filter((c) => c.estadoGrupo === grupo).length }))
+  };
+}

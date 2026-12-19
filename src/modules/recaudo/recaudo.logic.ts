@@ -76,7 +76,9 @@ export function validarPlantilla(p: PlantillaArchivo): string | null {
   return null;
 }
 
-export function parseArchivo(texto: string, p: PlantillaArchivo) {
+export function parseArchivo(texto: string, plantilla: PlantillaArchivo) {
+  // Excel files arrive as ';' text whatever separator the company's template uses; one column can never be a valid file.
+  const p = encabezados(texto, plantilla).length > 1 ? plantilla : { ...plantilla, separador: ';' };
   const lines = texto.replace(/^﻿/, '').split(/\r?\n/);
   const hi = Math.max(0, p.filaEncabezado - 1);
   const errores: ErrorFila[] = [];

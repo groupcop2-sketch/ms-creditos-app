@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { createComercial, createLibranzera, listComerciales, listComercialesCatalogs, listLibranzeras, updateComercial, updateComercialEstado } from './comerciales.service.js';
+import { getEstadoLicencia } from '../plataforma/plataforma.service.js';
+import { crearUsuarioVendedor } from './usuarios-vendedor.js';
 const contactoSchema = z.object({
     idTipoIdentificacion: z.coerce.number().int().positive().nullable().optional(),
     identificacion: z.string().trim().nullable().optional(),
@@ -86,5 +88,14 @@ export async function comercialesRoutes(app) {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         const body = estadoComercialSchema.parse(request.body);
         return updateComercialEstado(params.id, body.activo);
+    });
+    // Login for the seller: it only reaches /vendedor.
+    app.post('/vendedores/:id/usuario', { preHandler: [app.authenticate, requirePermission('usuarios:create')] }, async (request, reply) => {
+        const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        const body = z.object({ nombreUsuario: z.string().trim().min(3).max(80), contrasena: z.string().min(8) }).parse(request.body);
+        const licencia = await getEstadoLicencia();
+        if (licencia.cupoLleno)
+            return reply.code(409).send({ message: `La licencia permite ${licencia.maxUsuarios} usuarios activos y ya hay ${licencia.usuariosActivos}.` });
+        return crearUsuarioVendedor(params.id, body);
     });
 }

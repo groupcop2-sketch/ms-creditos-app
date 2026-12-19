@@ -174,6 +174,7 @@ export async function getBranding() {
     bannerUrl: bannerUrl(c),
     bannerInternoUrl: bannerInternoUrl(c),
     urlPortal: c.url_portal,
+    urlAdmin: c.url_admin,
     correoSoporte: c.correo_soporte,
     licenciaVigente: lic.vigente
   };

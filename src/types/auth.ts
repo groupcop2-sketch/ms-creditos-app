@@ -5,6 +5,8 @@ export interface JwtUserPayload {
   permissions: string[];
   /** Set for logins of a payroll company: they can only use /empresa-pagos. */
   empresaId?: number;
+  /** Set for logins of a seller: they can only use /vendedor. */
+  comercialId?: number;
 }
 
 export interface SecurityUserProfile {
