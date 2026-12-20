@@ -1,8 +1,9 @@
 import { getLineasUsuario, listLineasNegocio, replaceLineasUsuario } from '../lineas-negocio/lineas-negocio.js';
 import { z } from 'zod';
 import { authenticateUser, changeUserPassword, createModule, createPermission, createRole, createSubmodule, createUser, deleteUser, hasUsers, getActiveStateId, getStateId, getCurrentUser, ensureSecurityCatalog, getRolePermissions, listIdentificationTypes, listPermissions, listRoles, listUsers, listSecurityCatalogTree, listUserModuleAccessTree, replaceRolePermissions, replaceUserRoles, SecurityError, updatePermission, updateRole, updateUser } from './security.service.js';
+import { esVendedor } from '../../types/auth.js';
 import { empresaDeUsuario } from '../pagadurias/usuarios-empresa.js';
-import { vendedorDeUsuario } from '../comerciales/usuarios-vendedor.js';
+import { asociarAsesor, listAsesoresParaUsuarios, vendedorDeUsuario } from '../comerciales/usuarios-vendedor.js';
 import { assertGestionSuperAdmin, getEstadoLicencia, PERMISO_SUPERADMIN } from '../plataforma/plataforma.service.js';
 const loginSchema = z.object({
     username: z.string().min(1),
@@ -70,6 +71,8 @@ function requirePermission(permission) {
         }
     };
 }
+/** Set when the login belongs to a seller, so the app opens the seller screen. */
+const perfilVendedor = (user, vendedor) => vendedor ? { id: vendedor.id, nombre: vendedor.nombre } : esVendedor(user) ? { id: null, nombre: user.fullName } : null;
 export async function securityRoutes(app) {
     app.post('/auth/login', async (request, reply) => {
         const body = parseBody(loginSchema, request.body);
@@ -92,7 +95,7 @@ export async function securityRoutes(app) {
         });
         return {
             token,
-            user: { ...user, empresa, vendedor: vendedor && { id: vendedor.id, nombre: vendedor.nombre } }
+            user: { ...user, empresa, vendedor: perfilVendedor(user, vendedor) }
         };
     });
     app.post('/auth/bootstrap', async (request, reply) => {
@@ -118,8 +121,9 @@ export async function securityRoutes(app) {
         };
     });
     app.get('/auth/me', { preHandler: [app.authenticate] }, async (request) => {
-        const user = request.user;
-        return getCurrentUser(Number(user.sub));
+        const id = Number(request.user.sub);
+        const [user, vendedor] = await Promise.all([getCurrentUser(id), vendedorDeUsuario(id)]);
+        return { ...user, vendedor: perfilVendedor(user, vendedor) };
     });
     app.get('/usuarios', { preHandler: [app.authenticate, requirePermission('usuarios:read')] }, async () => listUsers());
     app.post('/usuarios', { preHandler: [app.authenticate, requirePermission('usuarios:create')] }, async (request, reply) => {
@@ -167,6 +171,13 @@ export async function securityRoutes(app) {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         await assertGestionSuperAdmin(request.user?.permissions, { userId: params.id, roleIds: body.roleIds.map(Number) });
         return replaceUserRoles(params.id, body.roleIds);
+    });
+    app.get('/usuarios/asesores', { preHandler: [app.authenticate, requirePermission('usuarios:assign-roles')] }, async () => listAsesoresParaUsuarios());
+    app.put('/usuarios/:id/asesor', { preHandler: [app.authenticate, requirePermission('usuarios:assign-roles')] }, async (request) => {
+        const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        const body = parseBody(z.object({ comercialId: z.coerce.number().int().positive().nullable() }), request.body);
+        await assertGestionSuperAdmin(request.user.permissions, { userId: params.id });
+        return asociarAsesor(params.id, body.comercialId);
     });
     app.get('/lineas-negocio', { preHandler: [app.authenticate] }, async () => listLineasNegocio());
     app.get('/usuarios/:id/lineas-negocio', { preHandler: [app.authenticate, requirePermission('usuarios:assign-roles')] }, async (request) => {

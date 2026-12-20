@@ -1,6 +1,7 @@
 import { SecurityError } from '../security/security.service.js';
 import { lineasDeRequest, lineasEfectivas, protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
 import { getReporteCreditos } from './reporte-creditos.js';
+import { catalogosSimulacion, contextoSimulacion } from './simulacion.js';
 import { z } from 'zod';
 import { listCreditoEstudios, registrarEstudioCredito } from './estudio-credito.js';
 import { getSoporteClienteArchivo, listSoportesCliente, revisarSoporteCliente } from './soportes-cliente.js';
@@ -156,6 +157,11 @@ export async function creditosRoutes(app) {
     app.get('/fondeo/opciones', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
         const query = z.object({ creditoId: z.coerce.number().int().positive().optional() }).parse(request.query);
         return listOpcionesFondeo(await lineasDeRequest(request), query.creditoId);
+    });
+    app.get('/simulacion/catalogos', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => catalogosSimulacion(await lineasDeRequest(request)));
+    app.get('/simulacion/productos/:productoId', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
+        const params = z.object({ productoId: z.coerce.number().int().positive() }).parse(request.params);
+        return contextoSimulacion(params.productoId, await lineasDeRequest(request));
     });
     app.post('/simular', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
         const body = simulacionSchema.parse(request.body);

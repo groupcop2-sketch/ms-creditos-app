@@ -88,6 +88,43 @@ try {
   assert.deepEqual(Object.keys(vista.creditos[0]).sort(), ['cliente', 'consecutivo', 'empresa', 'estadoGrupo', 'estadoTexto', 'etapa', 'fecha', 'id', 'identificacion', 'monto', 'plazo', 'producto'], 'no debe salir ningún otro dato');
   console.log('ejemplo:', vista.grupos.map((g: any) => `${g.nombre} ${g.total}`).join(', '), '| etapas:', [...new Set(vista.creditos.map((c: any) => c.etapa?.nombre).filter(Boolean))].join(', '));
 
+  // Simulator: allowed by the menu permission of the role, with every figure the administrator gets, and nothing else.
+  const adminSim = firmar(['creditos:read', 'productos-creditos:read']);
+  const cat = await call(ven, 'GET', '/creditos/simulacion/catalogos');
+  assert.equal(cat.status, 200, cat.body.message);
+  assert.deepEqual(Object.keys(cat.body.empresas[0]).sort(), ['id', 'razonSocial'], 'solo el nombre de la empresa');
+  assert.ok(cat.body.lineas.length && cat.body.plazos.length && cat.body.fianzas.length);
+  const linea = cat.body.lineas.find((l: any) => l.nombre.includes('LIBRANZA PLUS'));
+  const pedido = { idProductoCredito: linea.id, montoSolicitado: 5000000, plazo: 6 };
+  const [sv, sa] = [await call(ven, 'POST', '/creditos/simular', pedido), await call(adminSim, 'POST', '/creditos/simular', pedido)];
+  assert.equal(sv.status, 200, sv.body.message);
+  assert.deepEqual(sv.body, sa.body);
+  assert.ok((await call(ven, 'GET', `/creditos/simulacion/productos/${linea.id}`)).body.atributos.length);
+  for (const u of ['/creditos', '/creditos/reporte', '/creditos/1/expediente', '/creditos/catalogos']) assert.equal((await call(ven, 'GET', u)).status, 403, u);
+  assert.equal((await call(ven, 'GET', '/security/auth/me')).body.vendedor.id, nuevo.body.id);
+
+  // An old login with only the seller role and no seller behind: sees nothing until it is linked, also with a token issued before.
+  const rolVen = (await run(`select id_rol as id from "Creditos"."TBL_ROLES" where v_nom_rol = 'VENDEDOR'`)).rows[0].id;
+  const jefe = firmar(['usuarios:create', 'usuarios:update', 'usuarios:assign-roles']);
+  const suelto = (await call(jefe, 'POST', '/security/usuarios', { primerNombre: 'Suelto', nombreUsuario: 'suelto.x', correo: 'suelto.x@example.com', telefono: '3000000001', identificacion: '999000111444', contrasena: 'ClavePrueba1', idTipoIdentificacion: tipo, roleIds: [rolVen] })).body;
+  const viejo = app.jwt.sign({ sub: String(suelto.id), username: 'suelto.x', roles: ['VENDEDOR'], permissions: ['creditos:read', 'menu:simulacion', 'menu:solicitudes'] } as any);
+  assert.equal((await call(viejo, 'GET', '/creditos')).status, 403);
+  assert.equal((await call(viejo, 'GET', '/vendedor/creditos')).status, 409);
+  assert.equal((await call(viejo, 'GET', '/security/auth/me')).body.vendedor.id, null);
+  assert.equal((await call(viejo, 'GET', '/creditos/simulacion/catalogos')).status, 200);
+  const enlace = `/security/usuarios/${suelto.id}/asesor`;
+  assert.equal((await call(jefe, 'PUT', enlace, { comercialId: nuevo.body.id })).status, 409, 'ya tiene usuario');
+  assert.equal((await call(jefe, 'PUT', enlace, { comercialId: otro.id })).status, 200);
+  await run('update "Creditos"."TBL_CREDITOS" set id_comercial = $1 where id_credito = (select min(id_credito) from "Creditos"."TBL_CREDITOS")', [otro.id]);
+  assert.equal((await call(viejo, 'GET', '/vendedor/creditos')).body.creditos.length, 1, 'solo los suyos');
+  assert.equal((await call(jefe, 'GET', '/security/usuarios/asesores')).body.find((a: any) => a.id === otro.id).idUsuario, suelto.id);
+  // Never an administrator: the link would lock them out. Other roles keep seeing the credits.
+  const jefeReal = (await run(`select ur.id_usuario as id from "Creditos"."TBL_USUARIO_ROLES" ur join "Creditos"."TBL_ROLES" r on r.id_rol = ur.id_rol where r.v_nom_rol = 'CONSULTOR' limit 1`)).rows[0].id;
+  const { asociarAsesor } = await import('../src/modules/comerciales/usuarios-vendedor.ts');
+  await assert.rejects(asociarAsesor(jefeReal, otro.id), /rol Vendedor/);
+  const mixto = app.jwt.sign({ sub: '0', username: 'm', roles: ['ANALISTA DE CREDITO', 'VENDEDOR'], permissions: ['creditos:read'] } as any);
+  assert.equal((await call(mixto, 'GET', '/creditos')).status, 200);
+
   // Deactivating the seller cuts access at once, also with a token already issued.
   assert.equal((await call(admin, 'PATCH', `/comerciales/vendedores/${nuevo.body.id}/estado`, { activo: false })).status, 200);
   assert.equal((await call(ven, 'GET', '/vendedor/creditos')).status, 403);

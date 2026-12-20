@@ -5,9 +5,16 @@ export interface JwtUserPayload {
   permissions: string[];
   /** Set for logins of a payroll company: they can only use /empresa-pagos. */
   empresaId?: number;
-  /** Set for logins of a seller: they can only use /vendedor. */
+  /** Set for logins linked to a seller. See esVendedor. */
   comercialId?: number;
 }
+
+const ROLES_VENDEDOR = ['VENDEDOR', 'COMERCIAL', 'ASESOR', 'ASESOR COMERCIAL'];
+export const soloRolesVendedor = (roles: string[] = []) => roles.every((r) => ROLES_VENDEDOR.includes(r.trim().toUpperCase()));
+
+/** Sellers only see their own credits: a login linked to a seller, or one whose every role is a seller role (linked or not). */
+export const esVendedor = (user?: Pick<JwtUserPayload, 'comercialId' | 'roles'>) =>
+  Boolean(user && (user.comercialId || (user.roles?.length && soloRolesVendedor(user.roles))));
 
 export interface SecurityUserProfile {
   id: number;

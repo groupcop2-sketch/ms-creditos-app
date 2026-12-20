@@ -1,6 +1,7 @@
 import { pool } from '../../lib/db.js';
 import { estadoSolicitudDe } from '../creditos/creditos.service.js';
-import { createUser, SecurityError } from '../security/security.service.js';
+import { createUser, listRoles, SecurityError } from '../security/security.service.js';
+import { soloRolesVendedor } from '../../types/auth.js';
 /** Logins that belong to a seller. Being linked here limits the user to /vendedor, whatever roles they have. */
 let lista = null;
 export function ensureUsuariosVendedor() {
@@ -21,6 +22,35 @@ export async function vendedorDeUsuario(usuarioId) {
      where uc.id_usuario = $1`, [usuarioId]);
     return r.rows[0] ?? null;
 }
+/** Sellers a user can be linked to, and which user each one already has. */
+export async function listAsesoresParaUsuarios() {
+    await ensureUsuariosVendedor();
+    return (await pool.query(`select co.id_comercial as id, co.v_nombre_completo as nombre, co.v_codigo_vendedor as codigo, uc.id_usuario as "idUsuario"
+     from "Creditos"."TBL_COMERCIALES" co left join "Creditos"."TBL_USUARIO_COMERCIAL" uc on uc.id_comercial = co.id_comercial
+     order by co.v_nombre_completo`)).rows;
+}
+/** Links an existing user to a seller, or unlinks it with null. */
+export async function asociarAsesor(usuarioId, comercialId) {
+    await ensureUsuariosVendedor();
+    if (!comercialId) {
+        await pool.query('delete from "Creditos"."TBL_USUARIO_COMERCIAL" where id_usuario = $1', [usuarioId]);
+        return { updated: true };
+    }
+    const r = await pool.query(`select array(select r.v_nom_rol::text from "Creditos"."TBL_USUARIO_ROLES" ur inner join "Creditos"."TBL_ROLES" r on r.id_rol = ur.id_rol where ur.id_usuario = $1) as roles,
+       exists (select 1 from "Creditos"."TBL_COMERCIALES" where id_comercial = $2) as existe,
+       exists (select 1 from "Creditos"."TBL_USUARIO_COMERCIAL" where id_comercial = $2 and id_usuario <> $1) as ocupado`, [usuarioId, comercialId]);
+    const { roles, existe, ocupado } = r.rows[0];
+    if (!existe)
+        throw new SecurityError('Asesor no encontrado', 404);
+    // The link hides everything else: it would lock an administrator out.
+    if (!soloRolesVendedor(roles))
+        throw new SecurityError('Solo se puede asociar un asesor a un usuario que tenga únicamente el rol Vendedor', 409);
+    if (ocupado)
+        throw new SecurityError('Ese asesor ya está asociado a otro usuario', 409);
+    await pool.query(`insert into "Creditos"."TBL_USUARIO_COMERCIAL" (id_usuario, id_comercial) values ($1, $2)
+    on conflict (id_usuario) do update set id_comercial = excluded.id_comercial`, [usuarioId, comercialId]);
+    return { updated: true };
+}
 /** Login for an existing seller; personal data comes from the seller record. */
 export async function crearUsuarioVendedor(comercialId, input) {
     await ensureUsuariosVendedor();
@@ -31,8 +61,10 @@ export async function crearUsuarioVendedor(comercialId, input) {
         throw new SecurityError('Vendedor no encontrado', 404);
     if (c.usuario)
         throw new SecurityError('Este vendedor ya tiene usuario', 409);
+    // The role decides the menu (the simulator).
+    const rol = (await listRoles()).find((x) => x.nombre.trim().toUpperCase() === 'VENDEDOR');
     const user = await createUser({
-        ...input, primerNombre: c.v_primer_nombre, segundoNombre: c.v_seg_nombre, primerApellido: c.v_primer_apell, segundoApellido: c.v_seg_apell,
+        ...input, roleIds: rol ? [rol.id] : [], primerNombre: c.v_primer_nombre, segundoNombre: c.v_seg_nombre, primerApellido: c.v_primer_apell, segundoApellido: c.v_seg_apell,
         nombreCompleto: c.v_nombre_completo, correo: c.v_correo, telefono: c.v_telefono, identificacion: c.v_identificacion, idTipoIdentificacion: c.id_tip_identificacion
     });
     try {
@@ -52,7 +84,9 @@ const GRUPOS = [
 export async function creditosDeVendedor(usuarioId) {
     // Read from the DB on every request, so deactivating the seller cuts access at once.
     const vendedor = await vendedorDeUsuario(usuarioId);
-    if (!vendedor?.activo)
+    if (!vendedor)
+        throw new SecurityError('Tu usuario todavía no está asociado a un asesor. Pide al administrador que lo asocie en Seguridad → Usuarios.', 409);
+    if (!vendedor.activo)
         throw new SecurityError('Tu acceso de vendedor está inactivo. Comunícate con la financiera.', 403);
     const r = await pool.query(`select c.id_credito, c.consecutivo, c.v_nombre_cliente as cliente, c.v_identificacion_cliente as identificacion, em.v_razon_social as empresa, p.nombre as producto,
        c.val_monto_solicitado as monto, c.num_plazo as plazo, c.fec_radicacion as fecha, c.v_estado_solicitud as estado, et.etapa, et.aprobadas, et.total
