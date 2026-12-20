@@ -1,3 +1,4 @@
+import { protegerRutas } from '../../lib/proteger.js';
 import { z } from 'zod';
 import { listFinancieras, getFinancieraById, createFinanciera, updateFinanciera, listIntegraciones, createIntegracion, listIntegracionesByFinanciera, upsertIntegracionFinanciera, toggleIntegracionFinanciera, verificarIntegracionActiva } from './financieras.service.js';
 const createFinancieraSchema = z.object({
@@ -34,6 +35,8 @@ const upsertIntegracionFinancieraSchema = z.object({
     indModoPrueba: z.boolean().optional()
 });
 export async function financierasRoutes(app) {
+    // They hold the credentials of the integrations; only the on/off check is public.
+    protegerRutas(app, 'productos-creditos:create', ['/verificar']);
     // 1. Listar todas las financieras
     app.get('/', async () => {
         return listFinancieras();

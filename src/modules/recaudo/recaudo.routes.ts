@@ -1,4 +1,5 @@
-import { soloTodasLasLineas } from '../lineas-negocio/lineas-negocio.js';
+import { lineaPrincipal, lineasDeRequest, recursoEnLineas, soloTodasLasLineas } from '../lineas-negocio/lineas-negocio.js';
+import { pool } from '../../lib/db.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { JwtUserPayload } from '../../types/auth.js';
@@ -32,28 +33,54 @@ const plantilla = z.object({
   novedades: z.record(z.string(), z.string().max(80)).default({}),
   archivoEjemplo: z.string().max(200_000).nullish()
 });
+const lineaId = z.coerce.number().int().positive().nullish();
+
+/** Line of the notice each `:id` route works on. */
+const LINEA_DE: Record<string, string> = {
+  'cuentas-cobro': 'select id_linea_negocio as linea from "Creditos"."TBL_CUENTAS_COBRO" where id_cuenta_cobro = $1',
+  lotes: 'select cc.id_linea_negocio as linea from "Creditos"."TBL_RECAUDO_LOTES" l inner join "Creditos"."TBL_CUENTAS_COBRO" cc on cc.id_cuenta_cobro = l.id_cuenta_cobro where l.id_lote = $1',
+  'lotes/filas': `select cc.id_linea_negocio as linea from "Creditos"."TBL_RECAUDO_LOTE_FILAS" f inner join "Creditos"."TBL_RECAUDO_LOTES" l on l.id_lote = f.id_lote
+    inner join "Creditos"."TBL_CUENTAS_COBRO" cc on cc.id_cuenta_cobro = l.id_cuenta_cobro where f.id_lote_fila = $1`,
+  reportes: 'select cc.id_linea_negocio as linea from "Creditos"."TBL_RECAUDO_REPORTES" r inner join "Creditos"."TBL_CUENTAS_COBRO" cc on cc.id_cuenta_cobro = r.id_cuenta_cobro where r.id_reporte = $1'
+};
+
+/** Users limited to some lines only reach notices, batches and reports of those lines; the rest answers 404. */
+async function verificarLinea(request: FastifyRequest, reply: FastifyReply) {
+  const lineas = await lineasDeRequest(request);
+  if (!lineas) return;
+  const noExiste = () => reply.code(404).send({ message: 'Registro no encontrado' });
+  const recurso = request.routeOptions.url?.match(/\/recaudo\/(.+?)\/:id(?:\/|$)/)?.[1];
+  const idRecurso = Number((request.params as { id?: string }).id);
+  if (recurso && LINEA_DE[recurso] && Number.isInteger(idRecurso)) {
+    const r = await pool.query<{ linea: number }>(LINEA_DE[recurso], [idRecurso]);
+    if (r.rowCount && !lineas.includes(r.rows[0].linea)) return noExiste();
+  }
+  const pedido = { ...(request.query as object), ...(request.body as object | null) } as { lineaId?: unknown; empresaId?: unknown; creditoId?: unknown };
+  // Company operations name their line; without one they mean the main line.
+  if (pedido.empresaId && !lineas.includes(Number(pedido.lineaId ?? await lineaPrincipal()))) return noExiste();
+  if (pedido.creditoId && !(await recursoEnLineas('credito', Number(pedido.creditoId), lineas))) return noExiste();
+}
+
 const BIG = { bodyLimit: 6 * 1024 * 1024 };
 
 export async function recaudoRoutes(app: FastifyInstance) {
-  // shortcut: payroll collection mixes every line (one account per pagaduría); only all-lines users operate it. Split per line if MTB must collect on its own.
-  soloTodasLasLineas(app, 'El módulo de recaudo es solo para usuarios con acceso a todas las líneas de negocio');
   await ensureRecaudo().catch((err) => app.log.error(err, 'No se pudo preparar el modulo de recaudo'));
-  const read = { preHandler: [app.authenticate, requirePermission('recaudo:read')] };
-  const cobro = { preHandler: [app.authenticate, requirePermission('recaudo:cobro')] };
-  const aplicar = { preHandler: [app.authenticate, requirePermission('recaudo:aplicar')] };
+  const read = { preHandler: [app.authenticate, requirePermission('recaudo:read'), verificarLinea] };
+  const cobro = { preHandler: [app.authenticate, requirePermission('recaudo:cobro'), verificarLinea] };
+  const aplicar = { preHandler: [app.authenticate, requirePermission('recaudo:aplicar'), verificarLinea] };
   const config = { preHandler: [app.authenticate, requirePermission('recaudo:config')] };
-  const cierre = { preHandler: [app.authenticate, requirePermission('recaudo:cierre')] };
+  const cierre = { preHandler: [app.authenticate, requirePermission('recaudo:cierre'), soloTodasLasLineas('El mes se cierra para todas las líneas de negocio: lo hace un usuario con acceso a todas.')] };
 
-  app.get('/periodos/:periodo', read, async (req) => svc.resumenPeriodo(z.object({ periodo }).parse(req.params).periodo));
+  app.get('/periodos/:periodo', read, async (req) => svc.resumenPeriodo(z.object({ periodo }).parse(req.params).periodo, await lineasDeRequest(req)));
 
   // Collection notices
   app.get('/cuentas-cobro/vista-previa', read, async (req) => {
-    const q = z.object({ empresaId: z.coerce.number().int().positive(), periodo }).parse(req.query);
-    return svc.vistaPreviaCobro(q.empresaId, q.periodo);
+    const q = z.object({ empresaId: z.coerce.number().int().positive(), periodo, lineaId }).parse(req.query);
+    return svc.vistaPreviaCobro(q.empresaId, q.periodo, q.lineaId ?? await lineaPrincipal());
   });
   app.post('/cuentas-cobro', cobro, async (req) => {
-    const b = z.object({ empresaId: z.number().int().positive(), periodo, fechaPagoNomina: fecha.nullish(), idCuentaEgreso: z.number().int().positive().nullish() }).parse(req.body);
-    return svc.generarCuentaCobro({ ...b, usuarioId: usuarioId(req) });
+    const b = z.object({ empresaId: z.number().int().positive(), periodo, lineaId, fechaPagoNomina: fecha.nullish(), idCuentaEgreso: z.number().int().positive().nullish() }).parse(req.body);
+    return svc.generarCuentaCobro({ ...b, lineaId: b.lineaId ?? await lineaPrincipal(), usuarioId: usuarioId(req) });
   });
   app.get('/cuentas-cobro/:id', read, async (req) => svc.getCuentaCobro(id.parse(req.params).id));
   app.get('/cuentas-cobro/:id/pdf', read, async (req, reply) => {
@@ -82,20 +109,23 @@ export async function recaudoRoutes(app: FastifyInstance) {
   });
 
   // Payment files
-  app.post('/lotes/conciliar', { ...aplicar, ...BIG }, async (req) => svc.conciliarArchivo(z.object({ empresaId: z.number().int().positive(), periodo, texto }).parse(req.body)));
+  app.post('/lotes/conciliar', { ...aplicar, ...BIG }, async (req) => {
+    const b = z.object({ empresaId: z.number().int().positive(), periodo, lineaId, texto }).parse(req.body);
+    return svc.conciliarArchivo({ ...b, lineaId: b.lineaId ?? await lineaPrincipal() });
+  });
   app.post('/lotes', { ...aplicar, ...BIG }, async (req) => {
-    const b = z.object({ empresaId: z.number().int().positive(), periodo, texto, nombreArchivo: z.string().max(200).nullish(), fechaGiro: fecha, valorGirado: z.number().nonnegative() }).parse(req.body);
-    return svc.aplicarLote({ ...b, usuarioId: usuarioId(req) });
+    const b = z.object({ empresaId: z.number().int().positive(), periodo, lineaId, texto, nombreArchivo: z.string().max(200).nullish(), fechaGiro: fecha, valorGirado: z.number().nonnegative() }).parse(req.body);
+    return svc.aplicarLote({ ...b, lineaId: b.lineaId ?? await lineaPrincipal(), usuarioId: usuarioId(req) });
   });
   // Payment reports sent by the companies from their own login
-  app.get('/reportes', read, async (req) => listarReportes(z.object({ periodo }).parse(req.query).periodo));
+  app.get('/reportes', read, async (req) => listarReportes(z.object({ periodo }).parse(req.query).periodo, await lineasDeRequest(req)));
   app.post('/reportes/:id/conciliar', aplicar, async (req) => conciliarReporte(id.parse(req.params).id));
   app.post('/reportes/:id/aplicar', aplicar, async (req) => {
     const b = z.object({ fechaGiro: fecha, valorGirado: z.number().nonnegative() }).parse(req.body);
     return aplicarReporte(id.parse(req.params).id, { ...b, usuarioId: usuarioId(req) });
   });
   app.post('/reportes/:id/devolver', aplicar, async (req) => devolverReporte(id.parse(req.params).id, motivo.parse(req.body).motivo));
-  app.get('/lotes', read, async (req) => svc.listarLotes(z.object({ periodo }).parse(req.query).periodo));
+  app.get('/lotes', read, async (req) => svc.listarLotes(z.object({ periodo }).parse(req.query).periodo, await lineasDeRequest(req)));
   app.get('/lotes/:id', read, async (req) => svc.getLote(id.parse(req.params).id));
   app.post('/lotes/:id/reversar', aplicar, async (req) => svc.reversarLote(id.parse(req.params).id, motivo.parse(req.body).motivo, usuarioId(req)));
   app.post('/lotes/filas/:id/por-identificar', aplicar, async (req) => svc.dejarPorIdentificar(id.parse(req.params).id));
@@ -103,10 +133,10 @@ export async function recaudoRoutes(app: FastifyInstance) {
     const b = z.object({ creditoId: z.number().int().positive() }).parse(req.body);
     return svc.asignarFila(id.parse(req.params).id, b.creditoId, usuarioId(req));
   });
-  app.post('/periodos/:periodo/novedades-revisadas', aplicar, async (req) => svc.marcarNovedadesRevisadas(z.object({ periodo }).parse(req.params).periodo));
+  app.post('/periodos/:periodo/novedades-revisadas', aplicar, async (req) => svc.marcarNovedadesRevisadas(z.object({ periodo }).parse(req.params).periodo, await lineasDeRequest(req)));
 
   // Monthly close
-  app.get('/cierres/:periodo', read, async (req) => svc.estadoCierre(z.object({ periodo }).parse(req.params).periodo));
+  app.get('/cierres/:periodo', read, async (req) => svc.estadoCierre(z.object({ periodo }).parse(req.params).periodo, await lineasDeRequest(req)));
   app.post('/cierres/:periodo', cierre, async (req) => svc.cerrarPeriodo(z.object({ periodo }).parse(req.params).periodo, usuarioId(req)));
   app.post('/cierres/:periodo/reabrir', cierre, async (req) => svc.reabrirPeriodo(z.object({ periodo }).parse(req.params).periodo, motivo.parse(req.body).motivo, usuarioId(req)));
 }

@@ -1,5 +1,6 @@
 import bcrypt from 'bcryptjs';
 import { pool } from '../../lib/db.js';
+import { ensureMenu, MENU, permisoMenu, permisosDelMenu } from './menu.js';
 export class SecurityError extends Error {
     statusCode;
     constructor(message, statusCode = 400) {
@@ -44,10 +45,11 @@ async function withClient(runner) {
         client.release();
     }
 }
-export async function getActiveStateId(client = pool) {
-    const result = await client.query('select id_estado from "Creditos"."TBL_ESTADOS" where lower(v_descripcion) = $1 limit 1', ['activo']);
+export const getActiveStateId = (client = pool) => getStateId('activo', client);
+export async function getStateId(estado, client = pool) {
+    const result = await client.query('select id_estado from "Creditos"."TBL_ESTADOS" where lower(v_descripcion) = $1 limit 1', [estado]);
     if (!result.rowCount) {
-        throw new SecurityError('No existe el estado Activo en la tabla TBL_ESTADOS', 500);
+        throw new SecurityError(`No existe el estado ${estado} en la tabla TBL_ESTADOS`, 500);
     }
     return result.rows[0].id_estado;
 }
@@ -148,6 +150,7 @@ async function mapUserProfile(client, userId) {
     };
 }
 export async function authenticateUser(username, password) {
+    await ensureMenu();
     return withClient(async (client) => {
         const result = await client.query('select u.id_usuario, u.v_nom_usuario, u.v_nom_completo, u.v_correo, u.v_telefono, u.v_identificacion, u.v_contraseña, e.v_descripcion as estado from "Creditos"."TBL_USUARIOS" u inner join "Creditos"."TBL_ESTADOS" e on e.id_estado = u.id_estado where lower(u.v_nom_usuario) = lower($1) or lower(u.v_correo) = lower($1) order by case when lower(e.v_descripcion) = $2 then 0 else 1 end, u.id_usuario asc limit 1', [normalizeText(username), 'activo']);
         if (!result.rowCount) {
@@ -171,6 +174,7 @@ export async function authenticateUser(username, password) {
     });
 }
 export async function getCurrentUser(userId) {
+    await ensureMenu();
     return withClient(async (client) => mapUserProfile(client, userId));
 }
 export async function listUsers() {
@@ -251,6 +255,32 @@ export async function updateUser(userId, input) {
         return getCurrentUser(userId);
     });
 }
+/** Who did what must survive: a user with any record behind is deactivated, never deleted. */
+export async function deleteUser(userId) {
+    const columnas = await pool.query(`select c.table_name as tabla, c.column_name as columna from information_schema.columns c
+     inner join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name and t.table_type = 'BASE TABLE'
+     where c.table_schema = 'Creditos' and c.data_type in ('integer', 'bigint') and (c.column_name like 'id\\_usuario%' or c.column_name like 'usuario\\_%')
+       and c.table_name not in ('TBL_USUARIOS', 'TBL_USUARIO_ROLES', 'TBL_USUARIO_LINEAS_NEGOCIO', 'TBL_USUARIO_EMPRESA', 'TBL_USUARIO_COMERCIAL')`);
+    const historial = columnas.rows.map((c) => `exists (select 1 from "Creditos"."${c.tabla}" where "${c.columna}" = $1)`).join(' or ');
+    const conHistorial = () => new SecurityError('Este usuario ya tiene movimientos registrados y no se puede eliminar. Puedes inactivarlo: no podrá volver a entrar.', 409);
+    return withClient(async (client) => {
+        if (historial && (await client.query(`select (${historial}) as usado`, [userId])).rows[0].usado)
+            throw conHistorial();
+        await client.query('begin');
+        try {
+            await client.query('delete from "Creditos"."TBL_USUARIO_ROLES" where id_usuario = $1', [userId]);
+            const r = await client.query('delete from "Creditos"."TBL_USUARIOS" where id_usuario = $1', [userId]);
+            if (!r.rowCount)
+                throw new SecurityError('Usuario no encontrado', 404);
+            await client.query('commit');
+        }
+        catch (error) {
+            await client.query('rollback');
+            throw error.code === '23503' ? conHistorial() : error;
+        }
+        return { deleted: true };
+    });
+}
 export async function changeUserPassword(userId, password) {
     return withClient(async (client) => {
         const hash = await bcrypt.hash(password, 12);
@@ -318,6 +348,7 @@ export async function updateRole(roleId, input) {
     });
 }
 export async function replaceRolePermissions(roleId, permissionIds) {
+    const submenu = await ensureMenu();
     return withClient(async (client) => {
         const uniquePermissionIds = Array.from(new Set(permissionIds));
         if (!uniquePermissionIds.length) {
@@ -327,6 +358,16 @@ export async function replaceRolePermissions(roleId, permissionIds) {
         const permissionLookup = await client.query('select id_permiso, v_nom_permiso, v_desc_rol from "Creditos"."TBL_PERMISOS" where id_permiso = any($1::int[])', [uniquePermissionIds]);
         if (permissionLookup.rowCount !== uniquePermissionIds.length) {
             throw new SecurityError('Uno o mas permisos no existen', 404);
+        }
+        // A menu entry without the read permissions of its screen would open an empty screen.
+        const nombres = permissionLookup.rows.map((p) => p.v_nom_permiso);
+        const implicitos = permisosDelMenu(nombres).filter((p) => !nombres.includes(p));
+        if (implicitos.length) {
+            permissionLookup.rows.push(...(await client.query('select id_permiso, v_nom_permiso, v_desc_rol from "Creditos"."TBL_PERMISOS" where v_nom_permiso = any($1::text[])', [implicitos])).rows);
+        }
+        const rol = await client.query('select v_nom_rol as nombre from "Creditos"."TBL_ROLES" where id_rol = $1', [roleId]);
+        if (rol.rows[0]?.nombre.toLowerCase() === 'administrador' && !['menu:roles', 'roles:assign-permissions'].every((p) => nombres.includes(p))) {
+            throw new SecurityError('El rol Administrador debe conservar «Roles y permisos» en el menú y «Asignar permisos a roles»: sin ellos nadie podría volver a cambiar los permisos.', 409);
         }
         // Non-security permissions (e.g. creditos:*) reuse the submodule they are already assigned under.
         // Looked up before the delete below, which could remove the only existing assignment.
@@ -341,7 +382,7 @@ export async function replaceRolePermissions(roleId, permissionIds) {
             await client.query('delete from "Creditos"."TBL_ROL_SUBMODULO_PERMISO" where id_rol = $1', [roleId]);
             for (const permission of permissionLookup.rows) {
                 const prefix = permission.v_nom_permiso.split(':')[0];
-                const securityId = catalog.submodules[prefix];
+                const securityId = prefix === 'menu' ? submenu : catalog.submodules[prefix];
                 const other = submoduleByPrefix.get(prefix);
                 const submoduleId = securityId ?? other?.id_sub_modulo;
                 if (!submoduleId) {
@@ -359,12 +400,14 @@ export async function replaceRolePermissions(roleId, permissionIds) {
     });
 }
 export async function listPermissions() {
+    await ensureMenu();
     return withClient(async (client) => {
         const result = await client.query('select id_permiso, v_nom_permiso, v_desc_rol from "Creditos"."TBL_PERMISOS" order by v_nom_permiso');
         return result.rows.map((permission) => ({
             id: permission.id_permiso,
             nombre: permission.v_nom_permiso,
-            descripcion: permission.v_desc_rol
+            descripcion: permission.v_desc_rol,
+            menu: MENU.find((m) => permisoMenu(m.codigo) === permission.v_nom_permiso)?.grupo ?? null
         }));
     });
 }

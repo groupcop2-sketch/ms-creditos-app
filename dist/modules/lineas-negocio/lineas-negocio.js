@@ -35,16 +35,25 @@ export async function listLineasNegocio() {
     const r = await pool.query('select id_linea_negocio as id, v_nombre as nombre from "Creditos"."TBL_LINEAS_NEGOCIO" where activo order by id_linea_negocio');
     return r.rows;
 }
-/** Line ids the user is limited to, or null when the user sees every line. */
+/** Lines assigned to the user; empty = none assigned, so the user sees every line. */
+export async function getLineasUsuario(usuarioId) {
+    await ensureLineasNegocio();
+    const r = await pool.query('select id_linea_negocio as id from "Creditos"."TBL_USUARIO_LINEAS_NEGOCIO" where id_usuario = $1', [usuarioId]);
+    return r.rows.map((x) => x.id);
+}
+/** Line ids the user is limited to, or null when the user sees every line (none assigned, or all of them). */
 export async function lineasDeUsuario(usuarioId) {
     if (!Number.isInteger(usuarioId) || usuarioId <= 0)
         return null;
-    await ensureLineasNegocio();
-    const r = await pool.query('select id_linea_negocio as id from "Creditos"."TBL_USUARIO_LINEAS_NEGOCIO" where id_usuario = $1', [usuarioId]);
-    return r.rows.length ? r.rows.map((x) => x.id) : null;
+    const propias = await getLineasUsuario(usuarioId);
+    if (!propias.length || (await listLineasNegocio()).every((l) => propias.includes(l.id)))
+        return null;
+    return propias;
 }
-export async function getLineasUsuario(usuarioId) {
-    return (await lineasDeUsuario(usuarioId)) ?? [];
+/** The main line (P&S): what applies when a request does not name one. */
+export async function lineaPrincipal() {
+    await ensureLineasNegocio();
+    return (await pool.query(`select id_linea_negocio as id from "Creditos"."TBL_LINEAS_NEGOCIO" where v_nombre = 'P&S'`)).rows[0].id;
 }
 export async function replaceLineasUsuario(usuarioId, lineaIds) {
     await ensureLineasNegocio();
@@ -169,14 +178,10 @@ export function protegerPorLinea(app, porSegmento) {
 }
 /** Lines of the authenticated user (null = all), for list endpoints. */
 export const lineasDeRequest = (request) => lineasDeUsuario(Number(request.user?.sub));
-/** Every route of the plugin answers 403 to users limited to some lines (operations that mix lines, e.g. payroll collection). */
-export function soloTodasLasLineas(app, mensaje) {
-    app.addHook('onRoute', (route) => {
-        const verificar = async (request, reply) => {
-            if (request.user && (await lineasDeRequest(request)))
-                return reply.code(403).send({ message: mensaje });
-        };
-        const previos = route.preHandler ? (Array.isArray(route.preHandler) ? route.preHandler : [route.preHandler]) : [];
-        route.preHandler = [...previos, verificar];
-    });
+/** preHandler: 403 to users limited to some lines (operations that cover every line, e.g. the monthly close). */
+export function soloTodasLasLineas(mensaje) {
+    return async (request, reply) => {
+        if (await lineasDeRequest(request))
+            return reply.code(403).send({ message: mensaje });
+    };
 }

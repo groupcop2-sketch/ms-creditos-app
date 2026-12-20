@@ -4,6 +4,7 @@ import type { JwtUserPayload } from '../../types/auth.js';
 import { enviarReporte, getPeriodoEmpresa, leerArchivoEmpresa, NOVEDADES } from './reportes-empresa.js';
 
 const periodo = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Periodo AAAA-MM');
+const lineaId = z.coerce.number().int().positive().nullish();
 
 /** Portal of the payroll company. The company always comes from the token, never from the request. */
 export async function empresaPagosRoutes(app: FastifyInstance) {
@@ -14,16 +15,17 @@ export async function empresaPagosRoutes(app: FastifyInstance) {
     }]
   };
 
-  app.get('/periodos/:periodo', soloEmpresa, async (req) => getPeriodoEmpresa(usuario(req).empresaId, z.object({ periodo }).parse(req.params).periodo));
+  app.get('/periodos/:periodo', soloEmpresa, async (req) =>
+    getPeriodoEmpresa(usuario(req).empresaId, z.object({ periodo }).parse(req.params).periodo, z.object({ lineaId }).parse(req.query).lineaId));
 
   app.post('/leer-archivo', soloEmpresa, async (req) => {
-    const b = z.object({ periodo, texto: z.string().min(1, 'El archivo está vacío').max(2_000_000) }).parse(req.body);
-    return leerArchivoEmpresa(usuario(req).empresaId, b.periodo, b.texto);
+    const b = z.object({ periodo, lineaId, texto: z.string().min(1, 'El archivo está vacío').max(2_000_000) }).parse(req.body);
+    return leerArchivoEmpresa(usuario(req).empresaId, b.periodo, b.texto, b.lineaId);
   });
 
   app.post('/reportes', soloEmpresa, async (req) => {
     const b = z.object({
-      periodo,
+      periodo, lineaId,
       fechaGiro: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Fecha AAAA-MM-DD'),
       observacion: z.string().trim().max(1000).nullish(),
       pagos: z.array(z.object({

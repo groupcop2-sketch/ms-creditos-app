@@ -22,27 +22,42 @@ export function textoReporte(detalle, pagos) {
             return [q(d.consecutivo), d.identificacion, q(d.nombre), p.valor.toFixed(2), p.novedad].join(';');
         })].join('\n');
 }
-const SELECT = `select r.id_reporte, r.id_empresa, e.v_razon_social as empresa, r.id_cuenta_cobro, cc.consecutivo, r.periodo, r.pagos, r.total, to_char(r.fecha_giro, 'YYYY-MM-DD') as fecha_giro,
+const SELECT = `select r.id_reporte, r.id_empresa, e.v_razon_social as empresa, r.id_cuenta_cobro, cc.id_linea_negocio, cc.consecutivo, r.periodo, r.pagos, r.total, to_char(r.fecha_giro, 'YYYY-MM-DD') as fecha_giro,
     r.observacion, r.estado, r.motivo_devolucion, r.fec_creacion, coalesce(u.v_nom_completo, u.v_nom_usuario) as usuario
   from "Creditos"."TBL_RECAUDO_REPORTES" r
   inner join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = r.id_empresa
   inner join "Creditos"."TBL_CUENTAS_COBRO" cc on cc.id_cuenta_cobro = r.id_cuenta_cobro
   left join "Creditos"."TBL_USUARIOS" u on u.id_usuario = r.id_usuario`;
 const mapReporte = (r) => ({
-    id: r.id_reporte, empresaId: r.id_empresa, empresa: r.empresa, consecutivo: r.consecutivo, total: Number(r.total), empleados: r.pagos.length, fechaGiro: r.fecha_giro,
+    id: r.id_reporte, empresaId: r.id_empresa, lineaId: r.id_linea_negocio, empresa: r.empresa, consecutivo: r.consecutivo, total: Number(r.total), empleados: r.pagos.length, fechaGiro: r.fecha_giro,
     observacion: r.observacion, estado: r.estado, motivo: r.motivo_devolucion, fecha: r.fec_creacion, usuario: r.usuario
 });
 /* ---------- Company side ---------- */
-/** Cuenta de cobro of the period and the last report sent. Everything is scoped to `empresaId`, which comes from the token. */
-export async function getPeriodoEmpresa(empresaId, periodo) {
+/** Notices of the period, one per business line. Everything is scoped to `empresaId`, which comes from the token. */
+async function cuentasEmpresa(empresaId, periodo) {
     await ensureRecaudo();
-    const c = await pool.query(`select id_cuenta_cobro from "Creditos"."TBL_CUENTAS_COBRO" where id_empresa = $1 and periodo = $2 and estado <> 'ANULADA'`, [empresaId, periodo]);
-    const cuenta = c.rowCount ? await getCuentaCobro(c.rows[0].id_cuenta_cobro) : null;
+    return (await pool.query(`select cc.id_cuenta_cobro as id, cc.id_linea_negocio as "lineaId", ln.v_nombre as linea, cc.consecutivo
+     from "Creditos"."TBL_CUENTAS_COBRO" cc inner join "Creditos"."TBL_LINEAS_NEGOCIO" ln on ln.id_linea_negocio = cc.id_linea_negocio
+     where cc.id_empresa = $1 and cc.periodo = $2 and cc.estado <> 'ANULADA' order by cc.id_linea_negocio`, [empresaId, periodo])).rows;
+}
+/** The line the company chose, or its first notice of the month. */
+async function lineaReportada(empresaId, periodo, lineaId) {
+    const linea = lineaId ?? (await cuentasEmpresa(empresaId, periodo))[0]?.lineaId;
+    if (!linea)
+        throw new SecurityError(`Todavía no hay cuenta de cobro de ${nombrePeriodo(periodo)}`, 409);
+    return linea;
+}
+/** One notice of the period (the chosen line, or the first one) and the last report sent for it. */
+export async function getPeriodoEmpresa(empresaId, periodo, lineaId) {
+    const cuentas = await cuentasEmpresa(empresaId, periodo);
+    const elegida = cuentas.find((c) => c.lineaId === lineaId) ?? cuentas[0];
+    const cuenta = elegida ? await getCuentaCobro(elegida.id) : null;
     const r = cuenta ? await pool.query(`${SELECT} where r.id_cuenta_cobro = $1 and r.estado <> 'REEMPLAZADO' order by r.id_reporte desc limit 1`, [cuenta.id]) : null;
     const cierre = await pool.query(`select 1 from "Creditos"."TBL_RECAUDO_CIERRES" where periodo = $1 and estado = 'CERRADO'`, [periodo]);
     const reporte = r?.rows[0];
     return {
-        periodo, nombre: nombrePeriodo(periodo), novedades: NOVEDADES,
+        periodo, nombre: nombrePeriodo(periodo), novedades: NOVEDADES, lineaId: elegida?.lineaId ?? null,
+        cuentas: cuentas.map((c) => ({ lineaId: c.lineaId, linea: c.linea, consecutivo: c.consecutivo })),
         // Only what the company needs: no internal data of the credit.
         cuenta: cuenta && {
             consecutivo: cuenta.consecutivo, estado: cuenta.estado, total: cuenta.total,
@@ -54,13 +69,13 @@ export async function getPeriodoEmpresa(empresaId, periodo) {
     };
 }
 /** Reads the company's file (NOMIA format or its configured template) without saving anything. */
-export async function leerArchivoEmpresa(empresaId, periodo, texto) {
-    await ensureRecaudo();
+export async function leerArchivoEmpresa(empresaId, periodo, texto, lineaId) {
+    const linea = await lineaReportada(empresaId, periodo, lineaId);
     const esNomia = encabezados(texto, FORMATO_NOMIA).join(';').toLowerCase() === ENCABEZADO.toLowerCase();
     const plantilla = esNomia ? FORMATO_NOMIA : await getPlantilla(empresaId);
     if (!plantilla)
         throw new SecurityError('El archivo no tiene el formato esperado. Descarga el formato, llénalo y súbelo de nuevo.', 400);
-    const vista = vistaConciliacion(await prepararConciliacion(pool, empresaId, periodo, esNomia ? texto.replace(/^[^\r\n]*/, ENCABEZADO) : texto, plantilla));
+    const vista = vistaConciliacion(await prepararConciliacion(pool, empresaId, periodo, linea, esNomia ? texto.replace(/^[^\r\n]*/, ENCABEZADO) : texto, plantilla));
     // The company's own codes (01 = Retiro) become the NOMIA ones, by name.
     const codigo = (n) => !n ? '' : n in NOVEDADES ? n
         : Object.keys(NOVEDADES).find((k) => NOVEDADES[k].toLowerCase() === plantilla.novedades[n]?.trim().toLowerCase()) ?? '';
@@ -70,12 +85,13 @@ export async function enviarReporte(empresaId, input) {
     await ensureRecaudo();
     if (input.fechaGiro > hoy())
         throw new SecurityError('La fecha del giro no puede ser futura', 400);
+    const linea = await lineaReportada(empresaId, input.periodo, input.lineaId);
     const total = round(input.pagos.reduce((s, p) => s + p.valor, 0));
     const id = await tx(async (client) => {
         await assertPeriodoAbierto(input.periodo, client);
         // Same lock as aplicarLote: a report cannot be replaced while the financiera is applying it.
         await client.query('select id_empresa from "Creditos"."TBL_EMPRESAS" where id_empresa = $1 for update', [empresaId]);
-        const cuenta = await cuentaVigente(client, empresaId, input.periodo);
+        const cuenta = await cuentaVigente(client, empresaId, input.periodo, linea);
         if (!['GENERADA', 'ENVIADA'].includes(cuenta.estado))
             throw new SecurityError('Los pagos de este periodo ya fueron registrados por la financiera', 409);
         const det = await client.query('select id_credito from "Creditos"."TBL_CUENTA_COBRO_DETALLE" where id_cuenta_cobro = $1', [cuenta.id_cuenta_cobro]);
@@ -89,7 +105,7 @@ export async function enviarReporte(empresaId, input) {
         return r.rows[0].id_reporte;
     });
     await avisarFinanciera(id);
-    return getPeriodoEmpresa(empresaId, input.periodo);
+    return getPeriodoEmpresa(empresaId, input.periodo, linea);
 }
 /** Courtesy email; the report is already saved and visible in Pagos y facturación. Never throws. */
 async function avisarFinanciera(reporteId) {
@@ -109,9 +125,10 @@ async function avisarFinanciera(reporteId) {
     }
 }
 /* ---------- Financiera side ---------- */
-export async function listarReportes(periodo) {
+export async function listarReportes(periodo, lineas = null) {
     await ensureRecaudo();
-    return (await pool.query(`${SELECT} where r.periodo = $1 and r.estado <> 'REEMPLAZADO' order by (r.estado = 'ENVIADO') desc, r.id_reporte desc`, [periodo])).rows.map(mapReporte);
+    return (await pool.query(`${SELECT} where r.periodo = $1 and r.estado <> 'REEMPLAZADO' order by (r.estado = 'ENVIADO') desc, r.id_reporte desc`, [periodo])).rows
+        .filter((r) => !lineas || lineas.includes(r.id_linea_negocio)).map(mapReporte);
 }
 async function reportePendiente(id) {
     await ensureRecaudo();
@@ -120,19 +137,19 @@ async function reportePendiente(id) {
         throw new SecurityError('Reporte no encontrado', 404);
     if (r.estado !== 'ENVIADO')
         throw new SecurityError('La empresa reemplazó este reporte o ya fue gestionado. Actualiza la pantalla.', 409);
-    if ((await cuentaVigente(pool, r.id_empresa, r.periodo)).id_cuenta_cobro !== r.id_cuenta_cobro) {
+    if ((await cuentaVigente(pool, r.id_empresa, r.periodo, r.id_linea_negocio)).id_cuenta_cobro !== r.id_cuenta_cobro) {
         throw new SecurityError('La cuenta de cobro cambió después de este reporte. Devuélvelo para que la empresa lo envíe de nuevo.', 409);
     }
     return { ...r, texto: textoReporte((await getCuentaCobro(r.id_cuenta_cobro)).detalle, r.pagos) };
 }
 export async function conciliarReporte(id) {
     const r = await reportePendiente(id);
-    return { ...vistaConciliacion(await prepararConciliacion(pool, r.id_empresa, r.periodo, r.texto, FORMATO_NOMIA)), loteExistente: null };
+    return { ...vistaConciliacion(await prepararConciliacion(pool, r.id_empresa, r.periodo, r.id_linea_negocio, r.texto, FORMATO_NOMIA)), loteExistente: null };
 }
 export async function aplicarReporte(id, input) {
     const r = await reportePendiente(id);
     return aplicarLote({
-        ...input, empresaId: r.id_empresa, periodo: r.periodo, texto: r.texto, nombreArchivo: `Reporte de la empresa #${id}`, reporte: { id, formato: FORMATO_NOMIA }
+        ...input, empresaId: r.id_empresa, periodo: r.periodo, lineaId: r.id_linea_negocio, texto: r.texto, nombreArchivo: `Reporte de la empresa #${id}`, reporte: { id, formato: FORMATO_NOMIA }
     });
 }
 export async function devolverReporte(id, motivo) {

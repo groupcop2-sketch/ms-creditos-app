@@ -1,3 +1,4 @@
+import { protegerRutas } from '../../lib/proteger.js';
 import { protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -31,6 +32,7 @@ const sincronizarRecaudoSchema = z.object({
 });
 
 export async function contabilidadRoutes(app: FastifyInstance) {
+  protegerRutas(app, 'creditos:create');
   protegerPorLinea(app, { creditos: 'credito' });
   // 1. Estado y diagnóstico de conexión con la API de Contabilidad
   app.get('/status', {

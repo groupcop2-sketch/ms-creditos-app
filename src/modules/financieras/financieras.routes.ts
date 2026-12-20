@@ -1,3 +1,4 @@
+import { protegerRutas } from '../../lib/proteger.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
@@ -51,6 +52,8 @@ const upsertIntegracionFinancieraSchema = z.object({
 });
 
 export async function financierasRoutes(app: FastifyInstance) {
+  // They hold the credentials of the integrations; only the on/off check is public.
+  protegerRutas(app, 'productos-creditos:create', ['/verificar']);
   // 1. Listar todas las financieras
   app.get('/', async () => {
     return listFinancieras();

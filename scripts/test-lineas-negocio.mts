@@ -36,7 +36,8 @@ try {
   await run('update "Creditos"."TBL_PRODUCTOS_CREDITO" set id_linea_negocio = $1 where id_producto_credito = 11', [mtb]);
   const creditoMtb = (await run('select id_credito from "Creditos"."TBL_CREDITOS" where id_producto_credito = 11 limit 1')).rows[0]?.id_credito;
   const otro = (await run('select c.id_credito, (select id_credito_etapa from "Creditos"."TBL_CREDITO_ETAPAS" e where e.id_credito = c.id_credito limit 1) as etapa from "Creditos"."TBL_CREDITOS" c where c.id_producto_credito <> 11 and exists (select 1 from "Creditos"."TBL_CREDITO_ETAPAS" e where e.id_credito = c.id_credito) limit 1')).rows[0];
-  const usuarioTodo = (await run('select u.id_usuario from "Creditos"."TBL_USUARIOS" u where not exists (select 1 from "Creditos"."TBL_USUARIO_LINEAS_NEGOCIO" ul where ul.id_usuario = u.id_usuario) order by u.id_usuario limit 1')).rows[0]?.id_usuario;
+  const usuarioTodo = (await run('select id_usuario from "Creditos"."TBL_USUARIOS" order by id_usuario limit 1')).rows[0]?.id_usuario;
+  await replaceLineasUsuario(usuarioTodo, []);
   const usuarioMtb = (await run('select id_usuario from "Creditos"."TBL_USUARIOS" where id_usuario <> $1 order by id_usuario limit 1', [usuarioTodo ?? 0])).rows[0]?.id_usuario;
   assert.ok(creditoMtb && otro?.id_credito && otro.etapa && usuarioMtb && usuarioTodo, 'faltan datos de prueba: ' + JSON.stringify({ creditoMtb, otro, usuarioMtb, usuarioTodo }));
   await replaceLineasUsuario(usuarioMtb, [mtb]);
@@ -48,7 +49,7 @@ try {
   await app.register(recaudoRoutes, { prefix: '/api/v1/recaudo' });
   await app.register(sociosRoutes, { prefix: '/api/v1/socios' });
   await app.ready();
-  const perms = ['creditos:read', 'creditos:create', 'creditos:update', 'recaudo:read', 'socios:read', 'socios:create'];
+  const perms = ['creditos:read', 'creditos:create', 'creditos:update', 'recaudo:read', 'recaudo:cobro', 'recaudo:cierre', 'socios:read', 'socios:create'];
   const token = (id: number) => app.jwt.sign({ sub: String(id), username: 't', roles: [], permissions: perms });
   const pedirEn = (base: string) => (id: number, method: 'GET' | 'POST' | 'PATCH', url: string, payload?: object) =>
     app.inject({ method, url: base + url, headers: { authorization: `Bearer ${token(id)}` }, payload });
@@ -73,8 +74,41 @@ try {
   assert.equal(masivo.statusCode, 403);
   console.log('acceso por id: propio 200 · otra línea 404 (expediente, documentos, etapa, simular) · recaudo masivo 403');
 
-  // Other modules: recaudo closed, dashboard and socios filtered, socio writes closed, cross-line funding rejected.
-  assert.equal((await pedirEn('/api/v1/recaudo')(usuarioMtb, 'GET', '/periodos/2026-12')).statusCode, 403);
+  // Other modules: recaudo per line, dashboard and socios filtered, socio writes closed, cross-line funding rejected.
+  // Recaudo: the same company gets one notice per line; the MTB user only reaches the MTB one and cannot close the month.
+  const rec = pedirEn('/api/v1/recaudo');
+  const deuda = (await run(`select q.id_credito, c.id_empresa from "Creditos"."TBL_CREDITO_CUOTAS" q inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = q.id_credito
+    inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
+    where p.id_linea_negocio <> $1 and q.estado <> 'PAGADA' and c.id_empresa is not null
+    group by 1, 2 having (select count(distinct q2.id_credito) from "Creditos"."TBL_CREDITO_CUOTAS" q2 inner join "Creditos"."TBL_CREDITOS" c2 on c2.id_credito = q2.id_credito where c2.id_empresa = c.id_empresa and q2.estado <> 'PAGADA') > 1 limit 1`, [mtb])).rows[0];
+  await run('update "Creditos"."TBL_CREDITOS" set id_producto_credito = 11 where id_credito = $1', [deuda.id_credito]);
+  const periodo = '2028-01';
+  const filas = (r: any) => r.json().empresas.filter((e: any) => e.id === deuda.id_empresa);
+  const soloMtb = (await rec(usuarioMtb, 'GET', `/periodos/${periodo}`)).json().empresas;
+  assert.deepEqual(soloMtb.map((e: any) => [e.id, e.lineaId, e.creditos]), [[deuda.id_empresa, mtb, 1]]);
+  const ambas = filas(await rec(usuarioTodo, 'GET', `/periodos/${periodo}`));
+  assert.equal(ambas.length, 2);
+  const generar = (u: number, lineaId?: number) => rec(u, 'POST', '/cuentas-cobro', { empresaId: deuda.id_empresa, periodo, lineaId });
+  assert.equal((await generar(usuarioMtb)).statusCode, 404, 'sin línea es la principal: no es suya');
+  const ccMtb = await generar(usuarioMtb, mtb);
+  assert.equal(ccMtb.statusCode, 200, ccMtb.body);
+  assert.deepEqual(ccMtb.json().detalle.map((d: any) => d.idCredito), [deuda.id_credito]);
+  const ccOtra = await generar(usuarioTodo);
+  assert.equal(ccOtra.statusCode, 200, ccOtra.body);
+  assert.ok(ccOtra.json().detalle.every((d: any) => d.idCredito !== deuda.id_credito));
+  assert.equal((await generar(usuarioTodo, mtb)).statusCode, 409);
+  assert.equal((await rec(usuarioMtb, 'GET', `/cuentas-cobro/${ccMtb.json().id}`)).statusCode, 200);
+  assert.equal((await rec(usuarioMtb, 'GET', `/cuentas-cobro/${ccOtra.json().id}/excel`)).statusCode, 404);
+  assert.equal((await rec(usuarioMtb, 'GET', `/cierres/${periodo}`)).json().cuentas.length, 1);
+  assert.equal((await rec(usuarioMtb, 'POST', `/cierres/${periodo}`)).statusCode, 403);
+  const { getPeriodoEmpresa } = await import('../src/modules/recaudo/reportes-empresa.ts');
+  const vistaEmpresa = await getPeriodoEmpresa(deuda.id_empresa, periodo, mtb);
+  assert.equal(vistaEmpresa.cuentas.length, 2);
+  assert.equal(vistaEmpresa.cuenta?.consecutivo, ccMtb.json().consecutivo);
+  // All the lines assigned is the same as no restriction.
+  await replaceLineasUsuario(usuarioMtb, (await run('select id_linea_negocio as id from "Creditos"."TBL_LINEAS_NEGOCIO" where activo')).rows.map((x: any) => x.id));
+  assert.equal(filas(await rec(usuarioMtb, 'GET', `/periodos/${periodo}`)).length, 2);
+  await replaceLineasUsuario(usuarioMtb, [mtb]);
   const nombre11 = (await run('select nombre from "Creditos"."TBL_PRODUCTOS_CREDITO" where id_producto_credito = 11')).rows[0].nombre;
   const dashMtb = await getDashboardGerencial({}, [mtb]);
   const dashTodo = await getDashboardGerencial({}, null);
@@ -93,7 +127,7 @@ try {
   assert.equal((await pedirEn('/api/v1/socios')(usuarioMtb, 'GET', '/')).json().length, 1);
   await assert.rejects(asignarFondeoCredito(creditoMtb, { idInversion: invOtra.id_inversion, valorAsignado: 1 }), /otra linea/);
   await asignarFondeoCredito(creditoMtb, { idInversion: inv.id_inversion, valorAsignado: 1 }); // same line works (was broken: FOR UPDATE + GROUP BY)
-  console.log(`recaudo 403 · dashboard MTB ${dashMtb.indicadores.solicitudes}/${dashTodo.indicadores.solicitudes} solicitudes · socios filtrados y sin escritura · fondeo cruzado rechazado`);
+  console.log(`recaudo por línea · dashboard MTB ${dashMtb.indicadores.solicitudes}/${dashTodo.indicadores.solicitudes} solicitudes · socios filtrados y sin escritura · fondeo cruzado rechazado`);
 
   // A new product version keeps its line.
   const version = await createProductoCreditoVersion(11);

@@ -148,21 +148,21 @@ export async function productosCreditosRoutes(app) {
     app.get('/atributos-catalogo', { preHandler: [app.authenticate] }, async () => {
         return listTblAtributos();
     });
-    app.post('/atributos-catalogo', { preHandler: [app.authenticate] }, async (request) => {
+    app.post('/atributos-catalogo', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
         const body = tblAtributoSchema.parse(request.body);
         return createTblAtributo(body);
     });
-    app.put('/atributos-catalogo/:id', { preHandler: [app.authenticate] }, async (request) => {
+    app.put('/atributos-catalogo/:id', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         const body = tblAtributoSchema.parse(request.body);
         return updateTblAtributo(params.id, body);
     });
-    app.patch('/atributos-catalogo/:id/estado', { preHandler: [app.authenticate] }, async (request) => {
+    app.patch('/atributos-catalogo/:id/estado', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         const body = z.object({ activo: z.boolean() }).parse(request.body);
         return updateTblAtributoEstado(params.id, body.activo);
     });
-    app.delete('/atributos-catalogo/:id', { preHandler: [app.authenticate] }, async (request) => {
+    app.delete('/atributos-catalogo/:id', { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] }, async (request) => {
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
         return deleteTblAtributo(params.id);
     });

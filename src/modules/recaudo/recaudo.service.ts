@@ -5,6 +5,7 @@ import { SecurityError } from '../security/security.service.js';
 import { aplicarPagoCreditoTx, ensureEgresos, recalcularMoraCredito, reversarPagoCreditoTx } from '../creditos/creditos.service.js';
 import { getConfigPlataforma, getLogo } from '../plataforma/plataforma.service.js';
 import { ensureRecaudo } from './recaudo.schema.js';
+import { listLineasNegocio } from '../lineas-negocio/lineas-negocio.js';
 import { generarPdfCuentaCobro } from './recaudo.pdf.js';
 import {
   RESULTADOS_APLICABLES, RESULTADOS_REVISION, conciliar, fechaLimiteGiro, fechaPagoNomina, finDePeriodo, parseArchivo, periodoSiguiente,
@@ -19,6 +20,8 @@ type Db = Pick<ClientLike, 'query'>;
 const round = (n: number) => Math.round(n * 100) / 100;
 const num = (v: unknown) => Number(v ?? 0);
 const hoy = () => new Date().toISOString().slice(0, 10);
+/** "column is in the user's lines"; null = every line. Ids come from the DB. */
+const enLineas = (lineas: number[] | null, columna: string) => (lineas ? `${columna} in (${lineas.map(Number).join(',') || 'null'})` : 'true');
 
 function assertPeriodo(periodo: string) {
   if (!PERIODO.test(periodo)) throw new SecurityError('El periodo debe tener formato AAAA-MM', 400);
@@ -52,7 +55,7 @@ type FilaDetalle = {
 };
 
 /** Every unpaid installment due up to the end of the period, one row per credit (older unpaid ones carry over). */
-async function calcularDetalle(client: Db, empresaId: number, periodo: string) {
+async function calcularDetalle(client: Db, empresaId: number, periodo: string, lineaId: number) {
   const r = await client.query<FilaDetalle>(
     `select c.id_credito,
             coalesce(nullif(c.consecutivo::text, ''), 'CR-' || c.id_credito) as consecutivo,
@@ -67,12 +70,13 @@ async function calcularDetalle(client: Db, empresaId: number, periodo: string) {
             coalesce(sum(q.valor_cuota + q.valor_mora - q.valor_pagado) filter (where q.estado <> 'PAGADA' and q.fecha_vencimiento <= $2::date), 0) as total,
             coalesce(sum(greatest(0, q.capital - q.capital_pagado)), 0) as saldo_capital
      from "Creditos"."TBL_CREDITOS" c
+     inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
      inner join "Creditos"."TBL_CREDITO_CUOTAS" q on q.id_credito = c.id_credito
-     where c.id_empresa = $1
+     where c.id_empresa = $1 and p.id_linea_negocio = $3
      group by c.id_credito
      having count(*) filter (where q.estado <> 'PAGADA' and q.fecha_vencimiento <= $2::date) > 0
      order by c.v_nombre_cliente, c.id_credito`,
-    [empresaId, finDePeriodo(periodo)]
+    [empresaId, finDePeriodo(periodo), lineaId]
   );
   return r.rows.filter((x) => num(x.total) > 0);
 }
@@ -81,12 +85,12 @@ async function calcularDetalle(client: Db, empresaId: number, periodo: string) {
 
 type CuentaRow = {
   id_cuenta_cobro: number; consecutivo: string; id_empresa: number; periodo: string; fecha_emision: string; fecha_pago_nomina: string; fecha_limite_giro: string;
-  total: string; recibido: string; estado: string; id_cuenta_egreso: number | null; envios: number; fecha_ultimo_envio: string | null; correo_ultimo_envio: string | null;
+  total: string; recibido: string; estado: string; id_cuenta_egreso: number | null; envios: number; fecha_ultimo_envio: string | null; correo_ultimo_envio: string | null; id_linea_negocio: number;
 };
 const fechas = (a = '') => `to_char(${a}fecha_emision, 'YYYY-MM-DD') as fecha_emision, to_char(${a}fecha_pago_nomina, 'YYYY-MM-DD') as fecha_pago_nomina, to_char(${a}fecha_limite_giro, 'YYYY-MM-DD') as fecha_limite_giro`;
 const DATE_COLS = fechas();
 const mapCuenta = (c: CuentaRow) => ({
-  id: c.id_cuenta_cobro, consecutivo: c.consecutivo, empresaId: c.id_empresa, periodo: c.periodo, fechaEmision: c.fecha_emision,
+  id: c.id_cuenta_cobro, consecutivo: c.consecutivo, empresaId: c.id_empresa, lineaId: c.id_linea_negocio, periodo: c.periodo, fechaEmision: c.fecha_emision,
   fechaPagoNomina: c.fecha_pago_nomina, fechaLimiteGiro: c.fecha_limite_giro, total: num(c.total), recibido: num(c.recibido), estado: c.estado,
   idCuentaEgreso: c.id_cuenta_egreso, envios: c.envios, fechaUltimoEnvio: c.fecha_ultimo_envio, correoUltimoEnvio: c.correo_ultimo_envio
 });
@@ -101,26 +105,29 @@ async function empresa(client: Db, id: number) {
   return r.rows[0];
 }
 
-export async function resumenPeriodo(periodo: string) {
+/** One row per company and business line. `lineas`: the ones the user may see (null = all). */
+export async function resumenPeriodo(periodo: string, lineas: number[] | null = null) {
   assertPeriodo(periodo);
   await ensureRecaudo();
   const fin = finDePeriodo(periodo);
   // Companies with something to collect this period, plus those that already have a notice.
-  const empresas = await pool.query<EmpresaRow & { creditos: number; por_cobrar: string; tiene_plantilla: boolean }>(
+  const empresas = await pool.query<EmpresaRow & { id_linea_negocio: number; linea: string; creditos: number; por_cobrar: string; tiene_plantilla: boolean }>(
     `with deuda as (
-       select c.id_empresa, count(distinct c.id_credito)::int as creditos, sum(q.valor_cuota + q.valor_mora - q.valor_pagado) as por_cobrar
+       select c.id_empresa, p.id_linea_negocio, count(distinct c.id_credito)::int as creditos, sum(q.valor_cuota + q.valor_mora - q.valor_pagado) as por_cobrar
        from "Creditos"."TBL_CREDITOS" c
+       inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
        inner join "Creditos"."TBL_CREDITO_CUOTAS" q on q.id_credito = c.id_credito
        where q.estado <> 'PAGADA' and q.fecha_vencimiento <= $2::date and c.id_empresa is not null
-       group by c.id_empresa
+       group by c.id_empresa, p.id_linea_negocio
      )
-     select ${EMPRESA_COLS}, coalesce(d.creditos, 0) as creditos, coalesce(d.por_cobrar, 0) as por_cobrar,
+     select ${EMPRESA_COLS}, ln.id_linea_negocio, ln.v_nombre as linea, coalesce(d.creditos, 0) as creditos, coalesce(d.por_cobrar, 0) as por_cobrar,
             exists (select 1 from "Creditos"."TBL_RECAUDO_PLANTILLAS" p where p.id_empresa = e.id_empresa) as tiene_plantilla
      from "Creditos"."TBL_EMPRESAS" e
-     left join deuda d on d.id_empresa = e.id_empresa
-     where d.id_empresa is not null
-        or exists (select 1 from "Creditos"."TBL_CUENTAS_COBRO" cc where cc.id_empresa = e.id_empresa and cc.periodo = $1 and cc.estado <> 'ANULADA')
-     order by e.v_razon_social`,
+     cross join "Creditos"."TBL_LINEAS_NEGOCIO" ln
+     left join deuda d on d.id_empresa = e.id_empresa and d.id_linea_negocio = ln.id_linea_negocio
+     where ${enLineas(lineas, 'ln.id_linea_negocio')} and (d.id_empresa is not null
+        or exists (select 1 from "Creditos"."TBL_CUENTAS_COBRO" cc where cc.id_empresa = e.id_empresa and cc.id_linea_negocio = ln.id_linea_negocio and cc.periodo = $1 and cc.estado <> 'ANULADA'))
+     order by e.v_razon_social, ln.id_linea_negocio`,
     [periodo, fin]
   );
   const cuentas = await pool.query<CuentaRow & { creditos: number }>(
@@ -129,16 +136,16 @@ export async function resumenPeriodo(periodo: string) {
      from "Creditos"."TBL_CUENTAS_COBRO" cc where cc.periodo = $1 and cc.estado <> 'ANULADA'`,
     [periodo]
   );
-  const porEmpresa = new Map(cuentas.rows.map((c) => [c.id_empresa, c]));
+  const porEmpresa = new Map(cuentas.rows.map((c) => [`${c.id_empresa}-${c.id_linea_negocio}`, c]));
   const cierre = await pool.query<{ estado: string; fecha_cierre: string }>('select estado, fecha_cierre from "Creditos"."TBL_RECAUDO_CIERRES" where periodo = $1', [periodo]);
   return {
     periodo, nombre: nombrePeriodo(periodo),
     cierre: cierre.rows[0] ? { estado: cierre.rows[0].estado, fecha: cierre.rows[0].fecha_cierre } : null,
     empresas: empresas.rows.map((e) => {
-      const c = porEmpresa.get(e.id_empresa);
+      const c = porEmpresa.get(`${e.id_empresa}-${e.id_linea_negocio}`);
       const pago = fechaPagoNomina(periodo, e.dia_pago_nomina, e.ajustar_fin_semana);
       return {
-        id: e.id_empresa, nombre: e.v_razon_social, nit: e.v_nit, correo: correoEmpresa(e), tienePlantilla: e.tiene_plantilla,
+        id: e.id_empresa, lineaId: e.id_linea_negocio, linea: e.linea, nombre: e.v_razon_social, nit: e.v_nit, correo: correoEmpresa(e), tienePlantilla: e.tiene_plantilla,
         creditos: c ? c.creditos : e.creditos,
         cobrado: c ? num(c.total) : round(num(e.por_cobrar)),
         recibido: c ? num(c.recibido) : 0,
@@ -153,11 +160,11 @@ export async function resumenPeriodo(periodo: string) {
 
 /* ---------- Collection notices ---------- */
 
-export async function vistaPreviaCobro(empresaId: number, periodo: string) {
+export async function vistaPreviaCobro(empresaId: number, periodo: string, lineaId: number) {
   assertPeriodo(periodo);
   await ensureRecaudo();
   const e = await empresa(pool, empresaId);
-  const detalle = await calcularDetalle(pool, empresaId, periodo);
+  const detalle = await calcularDetalle(pool, empresaId, periodo, lineaId);
   const pago = fechaPagoNomina(periodo, e.dia_pago_nomina, e.ajustar_fin_semana);
   return { empresaId, periodo, fechaPagoNomina: pago, fechaLimiteGiro: fechaLimiteGiro(pago), detalle: detalle.map(mapDetalleCalc), total: round(detalle.reduce((s, d) => s + num(d.total), 0)) };
 }
@@ -166,7 +173,7 @@ const mapDetalleCalc = (d: FilaDetalle) => ({
   totalCuotas: d.total_cuotas, cuotasPendientes: d.cuotas_pendientes, valorCuota: num(d.valor_cuota), mora: num(d.mora), total: num(d.total), saldoCapital: num(d.saldo_capital)
 });
 
-export async function generarCuentaCobro(input: { empresaId: number; periodo: string; fechaPagoNomina?: string | null; idCuentaEgreso?: number | null; usuarioId: number | null }) {
+export async function generarCuentaCobro(input: { empresaId: number; periodo: string; lineaId: number; fechaPagoNomina?: string | null; idCuentaEgreso?: number | null; usuarioId: number | null }) {
   assertPeriodo(input.periodo);
   await ensureRecaudo();
   await ensureEgresos();
@@ -175,7 +182,7 @@ export async function generarCuentaCobro(input: { empresaId: number; periodo: st
     const e = await empresa(client, input.empresaId);
     await client.query('select id_empresa from "Creditos"."TBL_EMPRESAS" where id_empresa = $1 for update', [input.empresaId]);
     const existe = await client.query<{ consecutivo: string }>(
-      `select consecutivo from "Creditos"."TBL_CUENTAS_COBRO" where id_empresa = $1 and periodo = $2 and estado <> 'ANULADA'`, [input.empresaId, input.periodo]);
+      `select consecutivo from "Creditos"."TBL_CUENTAS_COBRO" where id_empresa = $1 and periodo = $2 and id_linea_negocio = $3 and estado <> 'ANULADA'`, [input.empresaId, input.periodo, input.lineaId]);
     if (existe.rowCount) throw new SecurityError(`Ya existe la cuenta de cobro ${existe.rows[0].consecutivo} para ${e.v_razon_social} en ${nombrePeriodo(input.periodo)}`, 409);
 
     const creditos = await client.query<{ id_credito: number }>(
@@ -184,7 +191,7 @@ export async function generarCuentaCobro(input: { empresaId: number; periodo: st
        where c.id_empresa = $1 and q.estado <> 'PAGADA'`, [input.empresaId]);
     for (const c of creditos.rows) await recalcularMoraCredito(client, c.id_credito);
 
-    const detalle = await calcularDetalle(client, input.empresaId, input.periodo);
+    const detalle = await calcularDetalle(client, input.empresaId, input.periodo, input.lineaId);
     if (!detalle.length) throw new SecurityError(`${e.v_razon_social} no tiene cuotas por cobrar en ${nombrePeriodo(input.periodo)}`, 400);
     const total = round(detalle.reduce((s, d) => s + num(d.total), 0));
     const pago = input.fechaPagoNomina || fechaPagoNomina(input.periodo, e.dia_pago_nomina, e.ajustar_fin_semana);
@@ -198,9 +205,9 @@ export async function generarCuentaCobro(input: { empresaId: number; periodo: st
     const seq = await client.query<{ n: string }>(`select nextval('"Creditos".seq_cuenta_cobro') as n`);
     const consecutivo = 'CC-' + String(seq.rows[0].n).padStart(6, '0');
     const cuenta = await client.query<{ id_cuenta_cobro: number }>(
-      `insert into "Creditos"."TBL_CUENTAS_COBRO" (consecutivo, id_empresa, periodo, fecha_pago_nomina, fecha_limite_giro, total, id_cuenta_egreso, id_usuario)
-       values ($1, $2, $3, $4, $5, $6, $7, $8) returning id_cuenta_cobro`,
-      [consecutivo, input.empresaId, input.periodo, pago, fechaLimiteGiro(pago), total, cuentaEgreso, input.usuarioId]
+      `insert into "Creditos"."TBL_CUENTAS_COBRO" (consecutivo, id_empresa, periodo, fecha_pago_nomina, fecha_limite_giro, total, id_cuenta_egreso, id_usuario, id_linea_negocio)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9) returning id_cuenta_cobro`,
+      [consecutivo, input.empresaId, input.periodo, pago, fechaLimiteGiro(pago), total, cuentaEgreso, input.usuarioId, input.lineaId]
     );
     const idCuenta = cuenta.rows[0].id_cuenta_cobro;
     for (const d of detalle) {
@@ -233,6 +240,7 @@ export async function getCuentaCobro(id: number) {
     : null;
   return {
     ...mapCuenta(c),
+    linea: (await listLineasNegocio()).find((l) => l.id === c.id_linea_negocio)?.nombre ?? null,
     periodoNombre: nombrePeriodo(c.periodo),
     empresa: { id: e.id_empresa, nombre: e.v_razon_social, nit: e.v_nit, contacto: e.v_contacto_nombre, correo: correoEmpresa(e) },
     cuentaGiro: cuentaGiro ? { banco: cuentaGiro.banco, tipo: cuentaGiro.tipo_cuenta, numero: cuentaGiro.numero_cuenta, titular: cuentaGiro.titular } : null,
@@ -354,19 +362,19 @@ export async function guardarPlantilla(empresaId: number, p: PlantillaArchivo & 
 
 /* ---------- Payment files (batches) ---------- */
 
-export async function cuentaVigente(client: Db, empresaId: number, periodo: string) {
+export async function cuentaVigente(client: Db, empresaId: number, periodo: string, lineaId: number) {
   const r = await client.query<CuentaRow>(
-    `select *, ${DATE_COLS} from "Creditos"."TBL_CUENTAS_COBRO" where id_empresa = $1 and periodo = $2 and estado <> 'ANULADA'`, [empresaId, periodo]);
+    `select *, ${DATE_COLS} from "Creditos"."TBL_CUENTAS_COBRO" where id_empresa = $1 and periodo = $2 and id_linea_negocio = $3 and estado <> 'ANULADA'`, [empresaId, periodo, lineaId]);
   if (!r.rowCount) throw new SecurityError(`Primero genera la cuenta de cobro de ${nombrePeriodo(periodo)} para esta empresa`, 409);
   return r.rows[0];
 }
 
 /** `formato`: overrides the company's file template (reports sent from the company's own login use the NOMIA format). */
-export async function prepararConciliacion(client: Db, empresaId: number, periodo: string, texto: string, formato?: PlantillaArchivo) {
+export async function prepararConciliacion(client: Db, empresaId: number, periodo: string, lineaId: number, texto: string, formato?: PlantillaArchivo) {
   assertPeriodo(periodo);
   const plantilla = formato ?? await getPlantilla(empresaId);
   if (!plantilla) throw new SecurityError('La empresa no tiene formato de archivo configurado. Configúralo en Formatos por empresa.', 409);
-  const cuenta = await cuentaVigente(client, empresaId, periodo);
+  const cuenta = await cuentaVigente(client, empresaId, periodo, lineaId);
   const det = await client.query<{ id_credito: number; consecutivo_credito: string; identificacion: string; nombre: string; total: string }>(
     'select id_credito, consecutivo_credito, identificacion, nombre, total from "Creditos"."TBL_CUENTA_COBRO_DETALLE" where id_cuenta_cobro = $1', [cuenta.id_cuenta_cobro]);
   const detalle: DetalleCobro[] = det.rows.map((d) => ({ idCredito: d.id_credito, consecutivo: d.consecutivo_credito, identificacion: d.identificacion, nombre: d.nombre, total: num(d.total) }));
@@ -382,7 +390,7 @@ export async function prepararConciliacion(client: Db, empresaId: number, period
       pagos: aplicables.length,
       revision: round(items.filter((i) => RESULTADOS_REVISION.has(i.resultado)).reduce((s, i) => s + i.valor, 0))
     },
-    hash: createHash('sha256').update(`${empresaId}|${periodo}|${texto.replace(/\r\n/g, '\n').trim()}`).digest('hex')
+    hash: createHash('sha256').update(`${empresaId}|${periodo}|${lineaId}|${texto.replace(/\r\n/g, '\n').trim()}`).digest('hex')
   };
 }
 
@@ -391,14 +399,14 @@ export const vistaConciliacion = (c: Awaited<ReturnType<typeof prepararConciliac
 });
 
 /** Dry run: nothing is written. */
-export async function conciliarArchivo(input: { empresaId: number; periodo: string; texto: string }) {
+export async function conciliarArchivo(input: { empresaId: number; periodo: string; lineaId: number; texto: string }) {
   await ensureRecaudo();
-  const c = await prepararConciliacion(pool, input.empresaId, input.periodo, input.texto);
+  const c = await prepararConciliacion(pool, input.empresaId, input.periodo, input.lineaId, input.texto);
   const previo = await pool.query<{ id_lote: number }>(`select id_lote from "Creditos"."TBL_RECAUDO_LOTES" where hash = $1 and estado = 'APLICADO'`, [c.hash]);
   return { ...vistaConciliacion(c), loteExistente: previo.rows[0]?.id_lote ?? null };
 }
 
-export async function aplicarLote(input: { empresaId: number; periodo: string; texto: string; nombreArchivo?: string | null; fechaGiro: string; valorGirado: number; usuarioId: number | null; reporte?: { id: number; formato: PlantillaArchivo } }) {
+export async function aplicarLote(input: { empresaId: number; periodo: string; lineaId: number; texto: string; nombreArchivo?: string | null; fechaGiro: string; valorGirado: number; usuarioId: number | null; reporte?: { id: number; formato: PlantillaArchivo } }) {
   await ensureRecaudo();
   const id = await tx(async (client) => {
     await assertPeriodoAbierto(input.periodo, client);
@@ -407,7 +415,7 @@ export async function aplicarLote(input: { empresaId: number; periodo: string; t
       const r = await client.query(`update "Creditos"."TBL_RECAUDO_REPORTES" set estado = 'APLICADO' where id_reporte = $1 and estado = 'ENVIADO'`, [input.reporte.id]);
       if (!r.rowCount) throw new SecurityError('La empresa reemplazó este reporte o ya fue gestionado. Actualiza la pantalla.', 409);
     }
-    const c = await prepararConciliacion(client, input.empresaId, input.periodo, input.texto, input.reporte?.formato);
+    const c = await prepararConciliacion(client, input.empresaId, input.periodo, input.lineaId, input.texto, input.reporte?.formato);
     if (c.parsed.errores.length) throw new SecurityError(`El archivo tiene ${c.parsed.errores.length} filas que no se pudieron leer. Corrígelas antes de aplicar.`, 409);
     if (round(input.valorGirado) !== c.totales.totalArchivo) {
       throw new SecurityError(`El archivo suma $${c.totales.totalArchivo.toLocaleString('es-CO')} y el giro registrado es $${round(input.valorGirado).toLocaleString('es-CO')}. Deben coincidir.`, 409);
@@ -477,10 +485,10 @@ const mapLote = (l: LoteRow) => ({
   totalAplicado: num(l.total_aplicado), filas: l.filas, pagos: l.pagos, estado: l.estado, motivoReverso: l.motivo_reverso, fecha: l.fec_creacion, usuario: l.usuario
 });
 
-export async function listarLotes(periodo: string) {
+export async function listarLotes(periodo: string, lineas: number[] | null = null) {
   assertPeriodo(periodo);
   await ensureRecaudo();
-  const r = await pool.query<LoteRow>(`${LOTE_SELECT} where l.periodo = $1 order by l.id_lote desc`, [periodo]);
+  const r = await pool.query<LoteRow>(`${LOTE_SELECT} where l.periodo = $1 and ${enLineas(lineas, 'cc.id_linea_negocio')} order by l.id_lote desc`, [periodo]);
   return r.rows.map(mapLote);
 }
 
@@ -561,13 +569,13 @@ export async function asignarFila(filaId: number, creditoId: number, usuarioId: 
   return getLote(idLote);
 }
 
-export async function marcarNovedadesRevisadas(periodo: string) {
+export async function marcarNovedadesRevisadas(periodo: string, lineas: number[] | null = null) {
   assertPeriodo(periodo);
   await assertPeriodoAbierto(periodo);
   const r = await pool.query(
     `update "Creditos"."TBL_RECAUDO_LOTE_FILAS" f set revisada = true
-     from "Creditos"."TBL_RECAUDO_LOTES" l
-     where l.id_lote = f.id_lote and l.periodo = $1 and l.estado = 'APLICADO' and f.resultado = 'NOVEDAD' and not f.revisada`, [periodo]);
+     from "Creditos"."TBL_RECAUDO_LOTES" l inner join "Creditos"."TBL_CUENTAS_COBRO" cc on cc.id_cuenta_cobro = l.id_cuenta_cobro
+     where l.id_lote = f.id_lote and l.periodo = $1 and l.estado = 'APLICADO' and f.resultado = 'NOVEDAD' and not f.revisada and ${enLineas(lineas, 'cc.id_linea_negocio')}`, [periodo]);
   return { revisadas: r.rowCount ?? 0 };
 }
 
@@ -575,11 +583,12 @@ export async function marcarNovedadesRevisadas(periodo: string) {
 
 type ResumenCuenta = { pagadas: number; conSaldo: number; arrastre: number; reclamar: number; novedades: number; favor: number };
 
-async function resumenCuentas(client: Db, periodo: string) {
-  const cuentas = await client.query<CuentaRow & { empresa: string }>(
-    `select cc.*, to_char(cc.fecha_limite_giro, 'YYYY-MM-DD') as fecha_limite_giro, e.v_razon_social as empresa
+async function resumenCuentas(client: Db, periodo: string, lineas: number[] | null) {
+  const cuentas = await client.query<CuentaRow & { empresa: string; linea: string }>(
+    `select cc.*, to_char(cc.fecha_limite_giro, 'YYYY-MM-DD') as fecha_limite_giro, e.v_razon_social as empresa, ln.v_nombre as linea
      from "Creditos"."TBL_CUENTAS_COBRO" cc inner join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = cc.id_empresa
-     where cc.periodo = $1 and cc.estado <> 'ANULADA' order by e.v_razon_social`, [periodo]);
+     inner join "Creditos"."TBL_LINEAS_NEGOCIO" ln on ln.id_linea_negocio = cc.id_linea_negocio
+     where cc.periodo = $1 and cc.estado <> 'ANULADA' and ${enLineas(lineas, 'cc.id_linea_negocio')} order by e.v_razon_social`, [periodo]);
   const filas = await client.query<{ id_cuenta_cobro: number; resultado: string; valor: string; cobrado: string | null }>(
     `select l.id_cuenta_cobro, f.resultado, f.valor, f.cobrado
      from "Creditos"."TBL_RECAUDO_LOTE_FILAS" f inner join "Creditos"."TBL_RECAUDO_LOTES" l on l.id_lote = f.id_lote
@@ -599,34 +608,35 @@ async function resumenCuentas(client: Db, periodo: string) {
         else if (f.resultado === 'CERO' || f.resultado === 'FALTANTE') { r.conSaldo++; r.arrastre += cobrado; r.reclamar += cobrado; }
       }
     }
-    return { cuenta: { ...mapCuenta(c), empresa: c.empresa }, resumen: r };
+    return { cuenta: { ...mapCuenta(c), empresa: c.empresa, linea: c.linea }, resumen: r };
   });
 }
 
-export async function estadoCierre(periodo: string) {
+export async function estadoCierre(periodo: string, lineas: number[] | null = null) {
   assertPeriodo(periodo);
   await ensureRecaudo();
-  const general = await resumenPeriodo(periodo);
-  const cuentas = await resumenCuentas(pool, periodo);
+  const general = await resumenPeriodo(periodo, lineas);
+  const cuentas = await resumenCuentas(pool, periodo, lineas);
+  const loteEnLinea = lineas ? `l.id_cuenta_cobro in (select cc.id_cuenta_cobro from "Creditos"."TBL_CUENTAS_COBRO" cc where ${enLineas(lineas, 'cc.id_linea_negocio')})` : 'true';
   const revision = await pool.query<{ id_lote_fila: number; id_lote: number; identificacion: string; nombre: string | null; valor: string; detalle: string | null; empresa: string }>(
     `select f.id_lote_fila, f.id_lote, f.identificacion, f.nombre, f.valor, f.detalle, e.v_razon_social as empresa
      from "Creditos"."TBL_RECAUDO_LOTE_FILAS" f
      inner join "Creditos"."TBL_RECAUDO_LOTES" l on l.id_lote = f.id_lote
      inner join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = l.id_empresa
-     where l.periodo = $1 and l.estado = 'APLICADO' and f.resultado in ('NO_ENCONTRADO', 'DUPLICADO') and not f.resuelta
+     where l.periodo = $1 and l.estado = 'APLICADO' and f.resultado in ('NO_ENCONTRADO', 'DUPLICADO') and not f.resuelta and ${loteEnLinea}
      order by f.id_lote, f.fila`, [periodo]);
   const novedades = await pool.query<{ pendientes: number; total: number }>(
     `select count(*) filter (where not f.revisada)::int as pendientes, count(*)::int as total
      from "Creditos"."TBL_RECAUDO_LOTE_FILAS" f inner join "Creditos"."TBL_RECAUDO_LOTES" l on l.id_lote = f.id_lote
-     where l.periodo = $1 and l.estado = 'APLICADO' and f.resultado = 'NOVEDAD'`, [periodo]);
+     where l.periodo = $1 and l.estado = 'APLICADO' and f.resultado = 'NOVEDAD' and ${loteEnLinea}`, [periodo]);
   const porIdentificar = await pool.query<{ valor: string }>(
     `select coalesce(sum(f.valor), 0) as valor from "Creditos"."TBL_RECAUDO_LOTE_FILAS" f inner join "Creditos"."TBL_RECAUDO_LOTES" l on l.id_lote = f.id_lote
-     where l.periodo = $1 and l.estado = 'APLICADO' and f.resultado in ('NO_ENCONTRADO', 'DUPLICADO') and f.resuelta and f.id_credito_pago is null`, [periodo]);
+     where l.periodo = $1 and l.estado = 'APLICADO' and f.resultado in ('NO_ENCONTRADO', 'DUPLICADO') and f.resuelta and f.id_credito_pago is null and ${loteEnLinea}`, [periodo]);
   const cierre = await pool.query('select * from "Creditos"."TBL_RECAUDO_CIERRES" where periodo = $1', [periodo]);
 
-  const sinCuenta = general.empresas.filter((e) => !e.cuenta).map((e) => ({ id: e.id, nombre: e.nombre }));
-  const sinEnviar = cuentas.filter((c) => c.cuenta.estado === 'GENERADA').map((c) => ({ id: c.cuenta.id, empresaId: c.cuenta.empresaId, nombre: c.cuenta.empresa, consecutivo: c.cuenta.consecutivo }));
-  const sinPago = cuentas.filter((c) => !c.resumen).map((c) => ({ id: c.cuenta.id, empresaId: c.cuenta.empresaId, nombre: c.cuenta.empresa, consecutivo: c.cuenta.consecutivo }));
+  const sinCuenta = general.empresas.filter((e) => !e.cuenta).map((e) => ({ id: e.id, lineaId: e.lineaId, nombre: e.nombre }));
+  const sinEnviar = cuentas.filter((c) => c.cuenta.estado === 'GENERADA').map((c) => ({ id: c.cuenta.id, empresaId: c.cuenta.empresaId, lineaId: c.cuenta.lineaId, nombre: c.cuenta.empresa, consecutivo: c.cuenta.consecutivo }));
+  const sinPago = cuentas.filter((c) => !c.resumen).map((c) => ({ id: c.cuenta.id, empresaId: c.cuenta.empresaId, lineaId: c.cuenta.lineaId, nombre: c.cuenta.empresa, consecutivo: c.cuenta.consecutivo }));
   const sinVencer = cuentas.filter((c) => c.cuenta.fechaLimiteGiro >= hoy()).map((c) => ({ nombre: c.cuenta.empresa, fechaLimiteGiro: c.cuenta.fechaLimiteGiro }));
   const nov = novedades.rows[0];
   const sum = (k: keyof ResumenCuenta) => round(cuentas.reduce((s, c) => s + (c.resumen?.[k] ?? 0), 0));
@@ -692,7 +702,7 @@ export async function cerrarPeriodo(periodo: string, usuarioId: number | null) {
   const borradores: Array<{ empresa: string; consecutivo?: string; error?: string }> = [];
   for (const c of estado.cuentas) {
     try {
-      const nueva = await generarCuentaCobro({ empresaId: c.empresaId, periodo: siguiente, usuarioId });
+      const nueva = await generarCuentaCobro({ empresaId: c.empresaId, lineaId: c.lineaId, periodo: siguiente, usuarioId });
       borradores.push({ empresa: c.empresa, consecutivo: nueva.consecutivo });
     } catch (err) {
       borradores.push({ empresa: c.empresa, error: err instanceof Error ? err.message : 'No se pudo generar' });

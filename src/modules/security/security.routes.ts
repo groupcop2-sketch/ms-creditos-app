@@ -9,7 +9,10 @@ import {
   createRole,
   createSubmodule,
   createUser,
+  deleteUser,
   hasUsers,
+  getActiveStateId,
+  getStateId,
   getCurrentUser,
   ensureSecurityCatalog,
   getRolePermissions,
@@ -41,7 +44,7 @@ const userSchema = z.object({
   segundoNombre: z.string().trim().nullable().optional(),
   primerApellido: z.string().trim().nullable().optional(),
   segundoApellido: z.string().trim().nullable().optional(),
-  nombreCompleto: z.string().min(1),
+  nombreCompleto: z.string().trim().min(1).optional(),
   nombreUsuario: z.string().min(3),
   correo: z.string().email(),
   telefono: z.string().min(5),
@@ -53,8 +56,11 @@ const userSchema = z.object({
 });
 
 const updateUserSchema = userSchema.omit({ contrasena: true, roleIds: true }).extend({
-  idEstado: z.coerce.number().int().positive().optional()
+  activo: z.boolean().optional()
 });
+/** The full name is built from its parts when the client does not send it. */
+const conNombre = <T extends { nombreCompleto?: string; primerNombre: string; segundoNombre?: string | null; primerApellido?: string | null; segundoApellido?: string | null }>(b: T) =>
+  ({ ...b, nombreCompleto: b.nombreCompleto || [b.primerNombre, b.segundoNombre, b.primerApellido, b.segundoApellido].filter(Boolean).join(' ') });
 
 const passwordSchema = z.object({
   contrasena: z.string().min(8)
@@ -144,7 +150,7 @@ export async function securityRoutes(app: FastifyInstance) {
 
     const catalog = await ensureSecurityCatalog();
     const user = await createUser({
-      ...body,
+      ...conNombre(body),
       roleIds: [catalog.adminRoleId]
     });
 
@@ -166,7 +172,7 @@ export async function securityRoutes(app: FastifyInstance) {
     return getCurrentUser(Number(user.sub));
   });
 
-  app.get('/usuarios', { preHandler: [app.authenticate] }, async () => listUsers());
+  app.get('/usuarios', { preHandler: [app.authenticate, requirePermission('usuarios:read')] }, async () => listUsers());
 
   app.post('/usuarios', { preHandler: [app.authenticate, requirePermission('usuarios:create')] }, async (request, reply) => {
     const body = parseBody(userSchema, request.body);
@@ -174,14 +180,32 @@ export async function securityRoutes(app: FastifyInstance) {
     if (licencia.cupoLleno) {
       return reply.code(409).send({ message: `La licencia permite ${licencia.maxUsuarios} usuarios activos y ya hay ${licencia.usuariosActivos}.` });
     }
-    return createUser(body);
+    return createUser(conNombre(body));
   });
 
   app.put('/usuarios/:id', { preHandler: [app.authenticate, requirePermission('usuarios:update')] }, async (request) => {
     const body = parseBody(updateUserSchema, request.body);
     const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
-    await assertGestionSuperAdmin((request.user as JwtUserPayload | undefined)?.permissions, { userId: params.id });
-    return updateUser(params.id, body);
+    const user = request.user as JwtUserPayload;
+    await assertGestionSuperAdmin(user.permissions, { userId: params.id });
+    const activo = await getActiveStateId();
+    const actual = (await listUsers()).find((u) => u.id === params.id);
+    // Without a new state the user keeps the one it has.
+    const idEstado = body.activo === undefined ? body.idEstado ?? actual?.idEstado : body.activo ? activo : await getStateId('inactivo');
+    if (idEstado !== activo && Number(user.sub) === params.id) throw new SecurityError('No puedes inactivar tu propio usuario', 409);
+    if (actual && idEstado === activo && actual.idEstado !== activo) {
+      const licencia = await getEstadoLicencia();
+      if (licencia.cupoLleno) throw new SecurityError(`La licencia permite ${licencia.maxUsuarios} usuarios activos y ya hay ${licencia.usuariosActivos}.`, 409);
+    }
+    return updateUser(params.id, { ...conNombre(body), idEstado });
+  });
+
+  app.delete('/usuarios/:id', { preHandler: [app.authenticate, requirePermission('usuarios:update')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const user = request.user as JwtUserPayload;
+    await assertGestionSuperAdmin(user.permissions, { userId: params.id });
+    if (Number(user.sub) === params.id) throw new SecurityError('No puedes eliminar tu propio usuario', 409);
+    return deleteUser(params.id);
   });
 
   app.patch('/usuarios/:id/contrasena', { preHandler: [app.authenticate, requirePermission('usuarios:change-password')] }, async (request) => {

@@ -1,3 +1,4 @@
+import { protegerRutas } from '../../lib/proteger.js';
 import { protegerPorLinea } from '../lineas-negocio/lineas-negocio.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -34,6 +35,7 @@ const paso8y9Schema = z.object({
 });
 
 export async function libranzaWorkflowRoutes(app: FastifyInstance) {
+  protegerRutas(app, 'creditos:create');
   protegerPorLinea(app, {});
   // 1. Arquitectura y definición del flujo de 10 pasos
   app.get('/arquitectura', {

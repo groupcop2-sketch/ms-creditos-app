@@ -1,6 +1,6 @@
 import { getLineasUsuario, listLineasNegocio, replaceLineasUsuario } from '../lineas-negocio/lineas-negocio.js';
 import { z } from 'zod';
-import { authenticateUser, changeUserPassword, createModule, createPermission, createRole, createSubmodule, createUser, hasUsers, getCurrentUser, ensureSecurityCatalog, getRolePermissions, listIdentificationTypes, listPermissions, listRoles, listUsers, listSecurityCatalogTree, listUserModuleAccessTree, replaceRolePermissions, replaceUserRoles, SecurityError, updatePermission, updateRole, updateUser } from './security.service.js';
+import { authenticateUser, changeUserPassword, createModule, createPermission, createRole, createSubmodule, createUser, deleteUser, hasUsers, getActiveStateId, getStateId, getCurrentUser, ensureSecurityCatalog, getRolePermissions, listIdentificationTypes, listPermissions, listRoles, listUsers, listSecurityCatalogTree, listUserModuleAccessTree, replaceRolePermissions, replaceUserRoles, SecurityError, updatePermission, updateRole, updateUser } from './security.service.js';
 import { empresaDeUsuario } from '../pagadurias/usuarios-empresa.js';
 import { vendedorDeUsuario } from '../comerciales/usuarios-vendedor.js';
 import { assertGestionSuperAdmin, getEstadoLicencia, PERMISO_SUPERADMIN } from '../plataforma/plataforma.service.js';
@@ -13,7 +13,7 @@ const userSchema = z.object({
     segundoNombre: z.string().trim().nullable().optional(),
     primerApellido: z.string().trim().nullable().optional(),
     segundoApellido: z.string().trim().nullable().optional(),
-    nombreCompleto: z.string().min(1),
+    nombreCompleto: z.string().trim().min(1).optional(),
     nombreUsuario: z.string().min(3),
     correo: z.string().email(),
     telefono: z.string().min(5),
@@ -24,8 +24,10 @@ const userSchema = z.object({
     roleIds: z.array(z.coerce.number().int().positive()).optional()
 });
 const updateUserSchema = userSchema.omit({ contrasena: true, roleIds: true }).extend({
-    idEstado: z.coerce.number().int().positive().optional()
+    activo: z.boolean().optional()
 });
+/** The full name is built from its parts when the client does not send it. */
+const conNombre = (b) => ({ ...b, nombreCompleto: b.nombreCompleto || [b.primerNombre, b.segundoNombre, b.primerApellido, b.segundoApellido].filter(Boolean).join(' ') });
 const passwordSchema = z.object({
     contrasena: z.string().min(8)
 });
@@ -101,7 +103,7 @@ export async function securityRoutes(app) {
         }
         const catalog = await ensureSecurityCatalog();
         const user = await createUser({
-            ...body,
+            ...conNombre(body),
             roleIds: [catalog.adminRoleId]
         });
         const token = await reply.jwtSign({
@@ -119,20 +121,40 @@ export async function securityRoutes(app) {
         const user = request.user;
         return getCurrentUser(Number(user.sub));
     });
-    app.get('/usuarios', { preHandler: [app.authenticate] }, async () => listUsers());
+    app.get('/usuarios', { preHandler: [app.authenticate, requirePermission('usuarios:read')] }, async () => listUsers());
     app.post('/usuarios', { preHandler: [app.authenticate, requirePermission('usuarios:create')] }, async (request, reply) => {
         const body = parseBody(userSchema, request.body);
         const licencia = await getEstadoLicencia();
         if (licencia.cupoLleno) {
             return reply.code(409).send({ message: `La licencia permite ${licencia.maxUsuarios} usuarios activos y ya hay ${licencia.usuariosActivos}.` });
         }
-        return createUser(body);
+        return createUser(conNombre(body));
     });
     app.put('/usuarios/:id', { preHandler: [app.authenticate, requirePermission('usuarios:update')] }, async (request) => {
         const body = parseBody(updateUserSchema, request.body);
         const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
-        await assertGestionSuperAdmin(request.user?.permissions, { userId: params.id });
-        return updateUser(params.id, body);
+        const user = request.user;
+        await assertGestionSuperAdmin(user.permissions, { userId: params.id });
+        const activo = await getActiveStateId();
+        const actual = (await listUsers()).find((u) => u.id === params.id);
+        // Without a new state the user keeps the one it has.
+        const idEstado = body.activo === undefined ? body.idEstado ?? actual?.idEstado : body.activo ? activo : await getStateId('inactivo');
+        if (idEstado !== activo && Number(user.sub) === params.id)
+            throw new SecurityError('No puedes inactivar tu propio usuario', 409);
+        if (actual && idEstado === activo && actual.idEstado !== activo) {
+            const licencia = await getEstadoLicencia();
+            if (licencia.cupoLleno)
+                throw new SecurityError(`La licencia permite ${licencia.maxUsuarios} usuarios activos y ya hay ${licencia.usuariosActivos}.`, 409);
+        }
+        return updateUser(params.id, { ...conNombre(body), idEstado });
+    });
+    app.delete('/usuarios/:id', { preHandler: [app.authenticate, requirePermission('usuarios:update')] }, async (request) => {
+        const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+        const user = request.user;
+        await assertGestionSuperAdmin(user.permissions, { userId: params.id });
+        if (Number(user.sub) === params.id)
+            throw new SecurityError('No puedes eliminar tu propio usuario', 409);
+        return deleteUser(params.id);
     });
     app.patch('/usuarios/:id/contrasena', { preHandler: [app.authenticate, requirePermission('usuarios:change-password')] }, async (request) => {
         const body = parseBody(passwordSchema, request.body);

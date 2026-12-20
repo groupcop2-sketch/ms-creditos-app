@@ -1,4 +1,5 @@
 import { pool } from '../../lib/db.js';
+import { lineaPrincipal } from '../lineas-negocio/lineas-negocio.js';
 import { sembrarPermisos } from '../creditos/permisos-etapa.js';
 // descripcion: max 50 chars (TBL_PERMISOS.v_desc_rol is varchar(50)).
 export const PERMISOS_RECAUDO = [
@@ -40,7 +41,9 @@ create table if not exists "Creditos"."TBL_CUENTAS_COBRO" (
   id_usuario integer null,
   fec_creacion timestamp without time zone not null default now()
 );
-create unique index if not exists ux_cuentas_cobro_empresa_periodo on "Creditos"."TBL_CUENTAS_COBRO"(id_empresa, periodo) where estado <> 'ANULADA';
+alter table "Creditos"."TBL_CUENTAS_COBRO" add column if not exists id_linea_negocio integer null references "Creditos"."TBL_LINEAS_NEGOCIO"(id_linea_negocio);
+drop index if exists "Creditos".ux_cuentas_cobro_empresa_periodo;
+create unique index if not exists ux_cuentas_cobro_empresa_periodo_linea on "Creditos"."TBL_CUENTAS_COBRO"(id_empresa, periodo, id_linea_negocio) where estado <> 'ANULADA';
 create table if not exists "Creditos"."TBL_CUENTA_COBRO_DETALLE" (
   id_detalle serial primary key,
   id_cuenta_cobro integer not null references "Creditos"."TBL_CUENTAS_COBRO"(id_cuenta_cobro) on delete cascade,
@@ -142,7 +145,11 @@ let listo = null;
 /** Additive only: new tables, indexes and permissions. Runs once per process. */
 export function ensureRecaudo() {
     listo ??= (async () => {
+        const principal = Number(await lineaPrincipal());
         await pool.query(DDL);
+        // One notice per company, month and business line; the ones created before lines existed are P&S.
+        await pool.query(`alter table "Creditos"."TBL_CUENTAS_COBRO" alter column id_linea_negocio set default ${principal}`);
+        await pool.query('update "Creditos"."TBL_CUENTAS_COBRO" set id_linea_negocio = $1 where id_linea_negocio is null', [principal]);
         await sembrarPermisos(PERMISOS_RECAUDO, 'creditos:create');
     })().catch((err) => { listo = null; throw err; });
     return listo;

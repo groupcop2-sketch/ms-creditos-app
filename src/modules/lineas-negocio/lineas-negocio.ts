@@ -42,16 +42,25 @@ export async function listLineasNegocio() {
   return r.rows;
 }
 
-/** Line ids the user is limited to, or null when the user sees every line. */
-export async function lineasDeUsuario(usuarioId: number): Promise<number[] | null> {
-  if (!Number.isInteger(usuarioId) || usuarioId <= 0) return null;
+/** Lines assigned to the user; empty = none assigned, so the user sees every line. */
+export async function getLineasUsuario(usuarioId: number) {
   await ensureLineasNegocio();
   const r = await pool.query<{ id: number }>('select id_linea_negocio as id from "Creditos"."TBL_USUARIO_LINEAS_NEGOCIO" where id_usuario = $1', [usuarioId]);
-  return r.rows.length ? r.rows.map((x) => x.id) : null;
+  return r.rows.map((x) => x.id);
 }
 
-export async function getLineasUsuario(usuarioId: number) {
-  return (await lineasDeUsuario(usuarioId)) ?? [];
+/** Line ids the user is limited to, or null when the user sees every line (none assigned, or all of them). */
+export async function lineasDeUsuario(usuarioId: number): Promise<number[] | null> {
+  if (!Number.isInteger(usuarioId) || usuarioId <= 0) return null;
+  const propias = await getLineasUsuario(usuarioId);
+  if (!propias.length || (await listLineasNegocio()).every((l) => propias.includes(l.id))) return null;
+  return propias;
+}
+
+/** The main line (P&S): what applies when a request does not name one. */
+export async function lineaPrincipal() {
+  await ensureLineasNegocio();
+  return (await pool.query<{ id: number }>(`select id_linea_negocio as id from "Creditos"."TBL_LINEAS_NEGOCIO" where v_nombre = 'P&S'`)).rows[0].id;
 }
 
 export async function replaceLineasUsuario(usuarioId: number, lineaIds: number[]) {
@@ -176,13 +185,9 @@ export function protegerPorLinea(app: FastifyInstance, porSegmento: Record<strin
 /** Lines of the authenticated user (null = all), for list endpoints. */
 export const lineasDeRequest = (request: FastifyRequest) => lineasDeUsuario(Number((request.user as JwtUserPayload | undefined)?.sub));
 
-/** Every route of the plugin answers 403 to users limited to some lines (operations that mix lines, e.g. payroll collection). */
-export function soloTodasLasLineas(app: FastifyInstance, mensaje: string) {
-  app.addHook('onRoute', (route: RouteOptions) => {
-    const verificar = async (request: FastifyRequest, reply: FastifyReply) => {
-      if (request.user && (await lineasDeRequest(request))) return reply.code(403).send({ message: mensaje });
-    };
-    const previos = route.preHandler ? (Array.isArray(route.preHandler) ? route.preHandler : [route.preHandler]) : [];
-    route.preHandler = [...previos, verificar];
-  });
+/** preHandler: 403 to users limited to some lines (operations that cover every line, e.g. the monthly close). */
+export function soloTodasLasLineas(mensaje: string) {
+  return async (request: FastifyRequest, reply: FastifyReply) => {
+    if (await lineasDeRequest(request)) return reply.code(403).send({ message: mensaje });
+  };
 }

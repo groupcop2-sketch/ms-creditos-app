@@ -1,3 +1,4 @@
+import { protegerRutas } from '../../lib/proteger.js';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { requirePermission } from './productos-creditos.routes.js';
@@ -32,6 +33,7 @@ const formatoSchema = z.object({
     activo: z.boolean().optional().default(true)
 });
 export async function configuracionFinancieraRoutes(app) {
+    protegerRutas(app, 'productos-creditos:create');
     // Rates set the interest of the products: writing them needs a session with permission.
     const puedeEditarTasas = { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] };
     // ==========================================

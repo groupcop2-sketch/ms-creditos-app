@@ -1,3 +1,4 @@
+import { protegerRutas } from '../../lib/proteger.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
@@ -63,6 +64,7 @@ const formatoSchema = z.object({
 });
 
 export async function configuracionFinancieraRoutes(app: FastifyInstance) {
+  protegerRutas(app, 'productos-creditos:create');
   // Rates set the interest of the products: writing them needs a session with permission.
   const puedeEditarTasas = { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] };
 
