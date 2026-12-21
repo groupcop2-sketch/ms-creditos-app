@@ -58,6 +58,8 @@ export interface TransitionInput {
   motivo?: string;
   descripcion?: string;
   payload?: Record<string, unknown>;
+  /** The signed PDF from ZapSign; without it COMPLETED builds the simulated package. */
+  pdfFirmado?: Buffer;
 }
 
 // ----------------------------------------------------
@@ -180,7 +182,7 @@ async function generatePagarePdf(credito: Record<string, unknown>, firmante: { n
     'haciéndose exigible judicial o extrajudicialmente de manera inmediata sin necesidad de requerimiento alguno,',
     'renunciando expresamente a la constitución en mora y a los requerimientos de ley (Art. 69 C.G.P.).',
     'La presente firma electrónica cuenta con plena validez probatoria conforme a la Ley 527 de 1999 y el',
-    'Decreto 2364 de 2012, certificada bajo protocolo criptográfico y trazabilidad de DocuSign.'
+    'Decreto 2364 de 2012, certificada bajo protocolo criptográfico y trazabilidad de ZapSign.'
   ];
 
   for (const line of legalText) {
@@ -225,7 +227,7 @@ async function generatePagarePdf(credito: Record<string, unknown>, firmante: { n
   });
 
   // Footer stamp
-  page.drawText('DocuSign Envelope ID: PENDING_AUTHENTICATION · Certificado Audit Trail Ley 527/1999', {
+  page.drawText('ZapSign ID: PENDING_AUTHENTICATION · Certificado Audit Trail Ley 527/1999', {
     x: 40,
     y: 30,
     size: 7,
@@ -293,7 +295,7 @@ async function generateContratoPdf(credito: Record<string, unknown>, firmante: {
     'a deducir de su salario mensual, honorarios o prestaciones sociales el valor correspondiente a las cuotas.',
     'CUARTA. GARANTÍA Y FIANZA: La obligación cuenta con respaldo de garantía y fianza institucional según el plan.',
     'QUINTA. MÉRITO EJECUTIVO: Las partes acuerdan que el presente contrato presta pleno mérito ejecutivo.',
-    'SEXTA. ACEPTACIÓN DE FIRMA DIGITAL: Las partes acuerdan el uso del sistema DocuSign para el perfeccionamiento',
+    'SEXTA. ACEPTACIÓN DE FIRMA DIGITAL: Las partes acuerdan el uso del sistema ZapSign para el perfeccionamiento',
     'jurídico del presente acuerdo, asignándole total equivalencia funcional con la firma manuscrita.'
   ];
 
@@ -344,7 +346,7 @@ async function generateContratoPdf(credito: Record<string, unknown>, firmante: {
   page.drawText('ORIGINADORA FINANCIERA S.A.S.', { x: 330, y: currentY - 45, size: 8, font: fontBold, color: textColor });
   page.drawText('NIT. 901.849.201-4  ·  Representante Legal', { x: 330, y: currentY - 60, size: 7.5, font: fontRegular, color: grayColor });
 
-  page.drawText('DocuSign Envelope ID: PENDING_AUTHENTICATION · Certificado Audit Trail Ley 527/1999', {
+  page.drawText('ZapSign ID: PENDING_AUTHENTICATION · Certificado Audit Trail Ley 527/1999', {
     x: 40,
     y: 30,
     size: 7,
@@ -412,7 +414,7 @@ async function generateAutorizacionDescuentoPdf(credito: Record<string, unknown>
     'TERCERA. CONTINUIDAD: En caso de traslado, sustitución patronal o cambio de dependencia, la presente libranza',
     'mantendrá plena validez jurídica hasta la cancelación absoluta de la obligación amparada.',
     'CUARTA. PROTECCIÓN DE SALARIO: Declaro que el monto descontado respeta los límites legales de inembargabilidad.',
-    'QUINTA. VALIDEZ DIGITAL: Acepto que la presente autorización sea firmada digitalmente vía DocuSign (Ley 527/1999).'
+    'QUINTA. VALIDEZ DIGITAL: Acepto que la presente autorización sea firmada digitalmente vía ZapSign (Ley 527/1999).'
   ];
 
   for (const line of clauses) {
@@ -460,7 +462,7 @@ async function generateAutorizacionDescuentoPdf(credito: Record<string, unknown>
   page.drawText(empresaNombre.slice(0, 32), { x: 330, y: currentY - 45, size: 8, font: fontBold, color: textColor });
   page.drawText('Gestión Humana / Nómina', { x: 330, y: currentY - 60, size: 7.5, font: fontRegular, color: grayColor });
 
-  page.drawText('DocuSign Envelope ID: PENDING_AUTHENTICATION · Certificado Audit Trail Ley 527/1999', {
+  page.drawText('ZapSign ID: PENDING_AUTHENTICATION · Certificado Audit Trail Ley 527/1999', {
     x: 40,
     y: 30,
     size: 7,
@@ -527,7 +529,7 @@ async function generateSeguroVidaPdf(credito: Record<string, unknown>, firmante:
     'TERCERA. DESIGNACIÓN BENEFICIARIOS: El remanente que llegare a existir tras cancelar el crédito pertenecerá',
     'a los herederos de ley según las normas sucesorales del Código Civil Colombiano.',
     'CUARTA. CONSENTIMIENTO Y FIRMA DIGITAL: Autorizo el tratamiento de mis datos y ratifico mi aceptación',
-    'mediante el sistema de firma electrónica avanzada DocuSign con plena validez probatoria.'
+    'mediante el sistema de firma electrónica ZapSign con plena validez probatoria.'
   ];
 
   for (const line of clauses) {
@@ -575,7 +577,7 @@ async function generateSeguroVidaPdf(credito: Record<string, unknown>, firmante:
   page.drawText('SEGUROS DE VIDA COLECTIVOS S.A.', { x: 330, y: currentY - 45, size: 8, font: fontBold, color: textColor });
   page.drawText('Póliza Vida Deudores Grupo  ·  Vigilado Superfinanciera', { x: 330, y: currentY - 60, size: 7.5, font: fontRegular, color: grayColor });
 
-  page.drawText('DocuSign Envelope ID: PENDING_AUTHENTICATION · Certificado Audit Trail Ley 527/1999', {
+  page.drawText('ZapSign ID: PENDING_AUTHENTICATION · Certificado Audit Trail Ley 527/1999', {
     x: 40,
     y: 30,
     size: 7,
@@ -590,171 +592,84 @@ async function generateSeguroVidaPdf(credito: Record<string, unknown>, firmante:
 // ----------------------------------------------------
 // DOCUSIGN REST API CLIENT (REAL & SIMULATION FALLBACK)
 // ----------------------------------------------------
-export class DocuSignClient {
-  private isSimulation: boolean;
-  private accountId: string;
-  private clientId: string;
-  private basePath: string;
+// ----------------------------------------------------
+// ZAPSIGN: the package travels as one PDF and the client signs from the link ZapSign returns.
+// Without ZAPSIGN_API_TOKEN it runs in simulation (nothing leaves the platform).
+// ----------------------------------------------------
+export const zapsignActivo = () => Boolean(env.ZAPSIGN_API_TOKEN);
 
-  constructor() {
-    this.isSimulation = env.DOCUSIGN_SIMULATION_MODE || !env.DOCUSIGN_ACCOUNT_ID;
-    this.accountId = env.DOCUSIGN_ACCOUNT_ID || 'docusign-sandbox-acct';
-    this.clientId = env.DOCUSIGN_CLIENT_ID || '';
-    this.basePath = env.DOCUSIGN_BASE_PATH.replace(/\/$/, '');
-  }
-
-  get isSimulated(): boolean {
-    return this.isSimulation;
-  }
-
-  async getAccessToken(): Promise<string> {
-    if (this.isSimulation) {
-      return `sim_token_${crypto.randomBytes(16).toString('hex')}`;
-    }
-    if (env.DOCUSIGN_ACCESS_TOKEN) {
-      return env.DOCUSIGN_ACCESS_TOKEN;
-    }
-    // If real JWT is configured, perform OAuth token exchange:
-    if (env.DOCUSIGN_RSA_PRIVATE_KEY && env.DOCUSIGN_CLIENT_ID && env.DOCUSIGN_USER_ID) {
-      try {
-        // Build JWT assertion for DocuSign
-        const now = Math.floor(Date.now() / 1000);
-        const header = { alg: 'RS256', typ: 'JWT' };
-        const claimSet = {
-          iss: env.DOCUSIGN_CLIENT_ID,
-          sub: env.DOCUSIGN_USER_ID,
-          aud: env.DOCUSIGN_AUTH_SERVER,
-          iat: now,
-          exp: now + 3600,
-          scope: 'signature impersonation'
-        };
-        const encodedHeader = Buffer.from(JSON.stringify(header)).toString('base64url');
-        const encodedClaimSet = Buffer.from(JSON.stringify(claimSet)).toString('base64url');
-        const signature = crypto.sign('RSA-SHA256', Buffer.from(`${encodedHeader}.${encodedClaimSet}`), env.DOCUSIGN_RSA_PRIVATE_KEY);
-        const assertion = `${encodedHeader}.${encodedClaimSet}.${signature.toString('base64url')}`;
-
-        const tokenRes = await fetch(`https://${env.DOCUSIGN_AUTH_SERVER}/oauth/token`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-            assertion
-          })
-        });
-
-        if (!tokenRes.ok) {
-          console.warn('DocuSign JWT exchange failed, falling back to simulated mode');
-          return `sim_token_${crypto.randomBytes(16).toString('hex')}`;
-        }
-        const data = await tokenRes.json() as { access_token: string };
-        return data.access_token;
-      } catch (err) {
-        console.warn('DocuSign JWT token error, falling back to simulation mode:', err);
-        return `sim_token_${crypto.randomBytes(16).toString('hex')}`;
-      }
-    }
-
-    return `sim_token_${crypto.randomBytes(16).toString('hex')}`;
-  }
-
-  async sendEnvelope(payload: {
-    asunto: string;
-    mensaje?: string;
-    firmante: { nombre: string; correo: string; identificacion?: string };
-    documentos: Array<{ id: string; nombre: string; content: Buffer }>;
-  }): Promise<{ envelopeId: string; signUrl: string; status: string; mode: 'LIVE' | 'SIMULACION' }> {
-    const accessToken = await this.getAccessToken();
-
-    // If running in live mode and we have real credentials
-    if (!this.isSimulation && env.DOCUSIGN_ACCOUNT_ID && !accessToken.startsWith('sim_token_')) {
-      try {
-        const envelopeDefinition = {
-          emailSubject: payload.asunto,
-          emailBlurb: payload.mensaje || 'Por favor revise y firme los documentos adjuntos de su crédito.',
-          status: 'sent',
-          documents: payload.documentos.map((d, idx) => ({
-            documentBase64: d.content.toString('base64'),
-            name: d.nombre,
-            fileExtension: 'pdf',
-            documentId: String(idx + 1)
-          })),
-          recipients: {
-            signers: [
-              {
-                email: payload.firmante.correo,
-                name: payload.firmante.nombre,
-                recipientId: '1',
-                routingOrder: '1',
-                tabs: {
-                  signHereTabs: [
-                    {
-                      anchorString: '[DEUDOR_FIRMA]',
-                      anchorUnits: 'pixels',
-                      anchorYOffset: '10',
-                      anchorXOffset: '0'
-                    }
-                  ]
-                }
-              }
-            ]
-          }
-        };
-
-        const res = await fetch(`${this.basePath}/v2.1/accounts/${this.accountId}/envelopes`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify(envelopeDefinition)
-        });
-
-        if (res.ok) {
-          const body = await res.json() as { envelopeId: string; status: string };
-          // Fetch Recipient View URL (embedded signing)
-          const viewRes = await fetch(`${this.basePath}/v2.1/accounts/${this.accountId}/envelopes/${body.envelopeId}/views/recipient`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${accessToken}`,
-              'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-              authenticationMethod: 'email',
-              userName: payload.firmante.nombre,
-              email: payload.firmante.correo,
-              recipientId: '1',
-              returnUrl: `${await baseEnlacesPortal()}/portal/firmas/docusign?status=completed&envelopeId=${body.envelopeId}`
-            })
-          });
-
-          const viewData = viewRes.ok ? await viewRes.json() as { url: string } : { url: '' };
-
-          return {
-            envelopeId: body.envelopeId,
-            signUrl: viewData.url || `${await baseEnlacesPortal()}/portal/firmas/docusign?envelopeId=${body.envelopeId}`,
-            status: 'SENT',
-            mode: 'LIVE'
-          };
-        }
-      } catch (err) {
-        console.warn('Real DocuSign API failed, falling back to simulated envelope:', err);
-      }
-    }
-
-    // SIMULATION MODE: Generates an official DocuSign-like envelope
-    const envelopeId = `DOCU-ENV-${crypto.randomUUID().slice(0, 18).toUpperCase()}`;
-    const signUrl = `${await baseEnlacesPortal()}/portal/firmas/docusign?envelopeId=${envelopeId}`;
-
-    return {
-      envelopeId,
-      signUrl,
-      status: 'SENT',
-      mode: 'SIMULACION'
-    };
-  }
+async function zapsign<T>(ruta: string, cuerpo?: unknown): Promise<T> {
+  const res = await fetch(`${env.ZAPSIGN_API_URL.replace(/\/$/, '')}${ruta}`, {
+    method: cuerpo ? 'POST' : 'GET',
+    headers: { Authorization: `Bearer ${env.ZAPSIGN_API_TOKEN}`, 'Content-Type': 'application/json', 'User-Agent': 'NOMIA' },
+    body: cuerpo ? JSON.stringify(cuerpo) : undefined
+  });
+  const body = await res.json().catch(() => ({})) as Record<string, unknown>;
+  if (!res.ok) throw new SecurityError(`ZapSign respondió ${res.status}: ${String(body.detail ?? body.message ?? body.error ?? 'sin detalle')}`, 502);
+  return body as T;
 }
 
-export const docusignClient = new DocuSignClient();
+/** Several PDFs as one, in the given order. */
+export async function unirPdfs(pdfs: Buffer[]) {
+  const unido = await PDFDocument.create();
+  for (const pdf of pdfs) {
+    const doc = await PDFDocument.load(pdf);
+    for (const pagina of await unido.copyPages(doc, doc.getPageIndices())) unido.addPage(pagina);
+  }
+  return Buffer.from(await unido.save());
+}
+
+/** Colombian mobile without the country code, as ZapSign expects it ("3001234567"). */
+export const celularZapSign = (tel: string | null | undefined) => (tel ?? '').replace(/\D/g, '').replace(/^57(?=\d{10}$)/, '');
+
+/** Our envelope state for a ZapSign document detail. */
+export function estadoZapSign(doc: { status?: string; deleted?: boolean; signers?: Array<{ status?: string }> }): DocuSignEstado {
+  const s = (doc.status ?? '').toLowerCase();
+  if (s === 'signed') return 'COMPLETED';
+  if (['refused', 'rejected', 'recusado'].includes(s)) return 'DECLINED';
+  if (doc.deleted) return 'VOIDED';
+  return doc.signers?.some((f) => f.status && f.status !== 'new') ? 'DELIVERED' : 'SENT';
+}
+
+type DocZapSign = { token: string; status?: string; deleted?: boolean; signed_file?: string | null; signers?: Array<{ status?: string; sign_url?: string }> };
+
+async function enviarAZapSign(p: { nombre: string; pdf: Buffer; referencia: string; firmante: { nombre: string; correo: string; telefono?: string | null } }) {
+  if (!zapsignActivo()) {
+    const envelopeId = `SIM-${crypto.randomUUID().slice(0, 18).toUpperCase()}`;
+    return { envelopeId, signUrl: `${await baseEnlacesPortal()}/portal?firma=${envelopeId}`, mode: 'SIMULACION' as const };
+  }
+  const doc = await zapsign<DocZapSign>('/docs/', {
+    name: p.nombre.slice(0, 255),
+    base64_pdf: p.pdf.toString('base64'),
+    lang: 'es',
+    external_id: p.referencia,
+    signers: [{
+      name: p.firmante.nombre,
+      email: p.firmante.correo,
+      phone_country: '57',
+      phone_number: celularZapSign(p.firmante.telefono),
+      auth_mode: 'assinaturaTela',
+      send_automatic_email: false // NOMIA sends its own email with the link
+    }]
+  });
+  const signUrl = doc.signers?.[0]?.sign_url;
+  if (!doc.token || !signUrl) throw new SecurityError('ZapSign no devolvió el enlace de firma', 502);
+  return { envelopeId: doc.token, signUrl, mode: 'LIVE' as const };
+}
+
+/** The document as ZapSign has it now; the signed PDF comes with it when it is complete. */
+async function consultarZapSign(token: string) {
+  const doc = await zapsign<DocZapSign>(`/docs/${encodeURIComponent(token)}/`);
+  const estado = estadoZapSign(doc);
+  let pdfFirmado: Buffer | undefined;
+  if (estado === 'COMPLETED' && doc.signed_file) {
+    const res = await fetch(doc.signed_file);
+    if (!res.ok) throw new SecurityError('No se pudo descargar el PDF firmado de ZapSign', 502);
+    pdfFirmado = Buffer.from(await res.arrayBuffer());
+  }
+  return { estado, pdfFirmado, doc };
+}
+
 
 // The product's catalog documents are free text: recognize the signable ones by name.
 // shortcut: matched by keywords in the document name; add a type column to the catalog if names drift.
@@ -763,7 +678,7 @@ export function tipoDeDocumentoCatalogo(nombre: string): TipoDocumentoSobre | nu
   if (n.includes('papeleria')) return 'PAPELERIA';
   if (n.includes('pagare')) return 'PAGARE';
   if (n.includes('mutuo')) return 'CONTRATO';
-  if (n.includes('fianza')) return 'CONTRATO_FIANZA';
+  if (n.includes('fianza')) return 'PAPELERIA'; // the Coophumana fianza is signed inside the papeleria
   if (n.includes('centrales')) return 'AUTORIZACION_CENTRALES';
   if (n.includes('conocimiento')) return 'CONOCIMIENTO_CLIENTE';
   if (n.includes('descuento')) return 'AUTORIZACION_DESCUENTO';
@@ -824,7 +739,17 @@ export async function vistaPreviaDocumento(creditoId: number, documento: string)
 // ----------------------------------------------------
 // DATABASE ACCESS & ENVELOPE WORKFLOW
 // ----------------------------------------------------
-export async function crearSobreCredito(input: CrearSobreInput) {
+// Order of the signing package: contrato, autorización, papelería (fianza y pagaré Coophumana), seguro.
+const ORDEN_PAQUETE: TipoDocumentoSobre[] = ['CONTRATO', 'AUTORIZACION_DESCUENTO', 'CONOCIMIENTO_CLIENTE', 'AUTORIZACION_CENTRALES', 'PAPELERIA', 'CONTRATO_FIANZA', 'SEGURO_VIDA', 'CARTA_INSTRUCCIONES', 'PAGARE'];
+
+export async function crearSobreCredito(input: CrearSobreInput): Promise<Awaited<ReturnType<typeof getSobreDetalle>>> {
+  const pedidos = input.documentosTipos?.length ? input.documentosTipos : (['CONTRATO', 'AUTORIZACION_DESCUENTO', 'PAPELERIA', 'SEGURO_VIDA', 'PAGARE'] as TipoDocumentoSobre[]);
+  // The pagaré is a título valor: it is signed as its own document, apart from the package.
+  if (pedidos.includes('PAGARE') && pedidos.length > 1) {
+    const paquete = await crearSobreCredito({ ...input, documentosTipos: pedidos.filter((t) => t !== 'PAGARE') });
+    await crearSobreCredito({ ...input, documentosTipos: ['PAGARE'] });
+    return paquete;
+  }
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -852,9 +777,7 @@ export async function crearSobreCredito(input: CrearSobreInput) {
     };
 
     // 2. Determine documents to bundle
-    const tipos = input.documentosTipos?.length
-      ? input.documentosTipos
-      : (['CONTRATO', 'AUTORIZACION_DESCUENTO', 'PAGARE', 'SEGURO_VIDA'] as const);
+    const tipos = [...new Set(pedidos)].sort((a, b) => ORDEN_PAQUETE.indexOf(a) - ORDEN_PAQUETE.indexOf(b));
 
     const documentosGenerados: Array<{ tipo: TipoDocumentoSobre; nombre: string; content: Buffer }> = [];
 
@@ -869,12 +792,13 @@ export async function crearSobreCredito(input: CrearSobreInput) {
     const asunto = input.asunto?.trim() || `Firma digital de documentos de crédito - ${credito.consecutivo || `CR-${input.creditoId}`}`;
     const mensaje = input.mensaje?.trim() || `Apreciado(a) ${firmante.nombre}, por favor revise y firme los documentos de su crédito.`;
 
-    // 3. Dispatch to DocuSign (Live or Simulation)
-    const dsResponse = await docusignClient.sendEnvelope({
-      asunto,
-      mensaje,
-      firmante,
-      documentos: documentosGenerados.map((d, i) => ({ id: String(i + 1), nombre: d.nombre, content: d.content }))
+    // 3. One PDF to ZapSign (or simulation without a token)
+    const referencia = String(credito.consecutivo || `CR-${input.creditoId}`);
+    const dsResponse = await enviarAZapSign({
+      nombre: `${tipos.length === 1 ? NOMBRE_TIPO[tipos[0]].replace(/^(el|la) /, '') : 'Documentos del crédito'} ${referencia}`,
+      pdf: await unirPdfs(documentosGenerados.map((d) => d.content)),
+      referencia,
+      firmante
     });
 
     // 4. Save Envelope in TBL_DOCUSIGN_ENVELOPES
@@ -945,7 +869,7 @@ export async function crearSobreCredito(input: CrearSobreInput) {
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 16px rgba(0,0,0,0.06);">
           <div style="background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); padding: 32px 24px; text-align: center; color: #ffffff;">
             <span style="display: inline-block; background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.4); padding: 4px 14px; border-radius: 999px; font-size: 11px; font-weight: 800; letter-spacing: 1px; margin-bottom: 10px;">
-              DOCUSIGN eSIGNATURE · FIRMA ELECTRÓNICA
+              FIRMA ELECTRÓNICA · ZAPSIGN
             </span>
             <h1 style="margin: 0 0 6px 0; font-size: 22px; font-weight: 800; color: #ffffff;">Documentos de su Crédito Listos para Firma</h1>
             <p style="margin: 0; font-size: 14px; color: #94a3b8;">Crédito <strong style="color: #ffffff;">#${credito.consecutivo || input.creditoId}</strong></p>
@@ -1032,7 +956,7 @@ export async function crearSobreCredito(input: CrearSobreInput) {
       `insert into "Creditos"."TBL_CREDITO_FIRMAS" (
         id_credito, proveedor, external_document_id, sign_url, estado,
         firmante_nombre, firmante_correo, firmante_telefono, fec_envio
-      ) values ($1, 'DOCUSIGN', $2, $3, 'ENVIADO', $4, $5, $6, now())
+      ) values ($1, 'ZAPSIGN', $2, $3, 'ENVIADO', $4, $5, $6, now())
       on conflict do nothing`,
       [
         input.creditoId,
@@ -1082,7 +1006,7 @@ export async function transicionarEstadoSobre(input: TransitionInput) {
     );
 
     if (!current.rowCount) {
-      throw new SecurityError(`El sobre DocuSign con ID ${input.envelopeId} no existe`, 404);
+      throw new SecurityError(`El envío a firma con ID ${input.envelopeId} no existe`, 404);
     }
 
     const envelope = current.rows[0];
@@ -1101,7 +1025,10 @@ export async function transicionarEstadoSobre(input: TransitionInput) {
     let sha256Hash: string | null = null;
 
     // When transitioning to COMPLETED, generate the signed stamped package & Audit Certificate
-    if (nuevoEstado === 'COMPLETED' && estadoAnterior !== 'COMPLETED') {
+    if (nuevoEstado === 'COMPLETED' && estadoAnterior !== 'COMPLETED' && input.pdfFirmado) {
+      pdfCombinado = input.pdfFirmado;
+      sha256Hash = crypto.createHash('sha256').update(input.pdfFirmado).digest('hex');
+    } else if (nuevoEstado === 'COMPLETED' && estadoAnterior !== 'COMPLETED') {
       const docsRes = await client.query<{ nombre_archivo: string; contenido_pdf: Buffer }>(
         `select nombre_archivo, contenido_pdf
          from "Creditos"."TBL_DOCUSIGN_ENVELOPE_DOCS"
@@ -1140,7 +1067,7 @@ export async function transicionarEstadoSobre(input: TransitionInput) {
             font: helveticaBold,
             color: rgb(0.08, 0.45, 0.2)
           });
-          page.drawText(`DocuSign Envelope ID: ${envelope.envelope_id.slice(0, 16)}...`, {
+          page.drawText(`ZapSign ID: ${envelope.envelope_id.slice(0, 16)}...`, {
             x: page.getWidth() - 200,
             y: page.getHeight() - 32,
             size: 6.5,
@@ -1279,13 +1206,14 @@ export async function transicionarEstadoSobre(input: TransitionInput) {
             `insert into "Creditos"."TBL_CREDITO_DOCUMENTO_ARCHIVOS" (
               id_credito_documento, nombre_archivo, mime_type, tamano_bytes, contenido,
               hash_archivo, observacion
-            ) values ($1, $2, 'application/pdf', $3, $4, $5, 'Firmado digitalmente vía DocuSign con Sello SHA-256')`,
+            ) values ($1, $2, 'application/pdf', $3, $4, $5, $6)`,
             [
               dr.id_credito_documento,
-              `DOCUSIGN_FIRMADO_${envelope.envelope_id.slice(0, 8)}.pdf`,
+              `FIRMADO_${envelope.envelope_id.slice(0, 8)}.pdf`,
               pdfCombinado.length,
               pdfCombinado,
-              hash
+              hash,
+              input.pdfFirmado ? 'Firmado electrónicamente en ZapSign' : 'Firma simulada (sin ZapSign)'
             ]
           );
         }
@@ -1394,7 +1322,7 @@ export async function getSobreDetalle(envelopeId: string) {
   );
 
   if (!envelopeRes.rowCount) {
-    throw new SecurityError('Sobre DocuSign no encontrado', 404);
+    throw new SecurityError('Envío a firma no encontrado', 404);
   }
   const envelope = envelopeRes.rows[0];
 
@@ -1468,48 +1396,49 @@ export async function getCombinedSignedPdf(envelopeId: string) {
   }
 
   return {
-    fileName: `DOCUSIGN_FIRMA_COMBINADA_${envelopeId}.pdf`,
+    fileName: `DOCUMENTOS_FIRMADOS_${envelopeId}.pdf`,
     content: res.rows[0].pdf_combinado
   };
 }
 
 // ----------------------------------------------------
-// WEBHOOK RECEIVER FOR DOCUSIGN CONNECT
+// ZAPSIGN WEBHOOK AND MANUAL CHANGES
 // ----------------------------------------------------
-export async function procesarDocuSignWebhook(payload: Record<string, unknown>) {
-  const envelopeId = String(
-    payload.envelopeId ||
-    payload.envelope_id ||
-    (payload.data && typeof payload.data === 'object' ? (payload.data as Record<string, unknown>).envelopeId : '')
-  );
-
-  if (!envelopeId) {
-    throw new SecurityError('Payload de webhook de DocuSign no contiene envelopeId', 400);
-  }
-
-  const rawStatus = String(
-    payload.status ||
-    payload.event ||
-    (payload.data && typeof payload.data === 'object' ? (payload.data as Record<string, unknown>).envelopeSummary : '')
-  ).toLowerCase();
-
-  let targetState: DocuSignEstado = 'SENT';
-  if (rawStatus.includes('delivered') || rawStatus.includes('opened') || rawStatus.includes('viewed')) {
-    targetState = 'DELIVERED';
-  } else if (rawStatus.includes('completed') || rawStatus.includes('signed')) {
-    targetState = 'COMPLETED';
-  } else if (rawStatus.includes('declined') || rawStatus.includes('rejected')) {
-    targetState = 'DECLINED';
-  } else if (rawStatus.includes('voided') || rawStatus.includes('canceled')) {
-    targetState = 'VOIDED';
-  }
-
+/** A ZapSign event: the state is read back from ZapSign itself, so a forged call cannot sign a credit. */
+export async function procesarZapSignWebhook(payload: Record<string, unknown>) {
+  const token = typeof payload.token === 'string' ? payload.token : '';
+  if (!token) throw new SecurityError('El evento de ZapSign no trae el token del documento', 400);
+  const actual = await pool.query<{ estado: DocuSignEstado }>(
+    'select estado from "Creditos"."TBL_DOCUSIGN_ENVELOPES" where envelope_id = $1', [token]);
+  if (!actual.rowCount) return { ignorado: 'documento que no es de NOMIA' };
+  const { estado, pdfFirmado } = await consultarZapSign(token);
+  if (estado === actual.rows[0].estado || !canTransition(actual.rows[0].estado, estado)) return { sinCambios: estado };
   return transicionarEstadoSobre({
-    envelopeId,
-    nuevoEstado: targetState,
-    accion: `WEBHOOK_DOCUSIGN_${targetState}`,
-    actor: 'DOCUSIGN_CONNECT',
-    descripcion: `Evento recibido vía Webhook DocuSign Connect (${rawStatus})`,
-    payload
+    envelopeId: token,
+    nuevoEstado: estado,
+    accion: `ZAPSIGN_${estado}`,
+    actor: 'ZAPSIGN',
+    motivo: typeof payload.rejected_reason === 'string' ? payload.rejected_reason : undefined,
+    descripcion: `Evento de ZapSign: ${String(payload.event_type ?? 'sin tipo')}`,
+    payload: { event_type: payload.event_type, status: payload.status },
+    pdfFirmado
   });
+}
+
+/** Re-reads a live, still-open envelope from ZapSign, so the state is right even if a webhook was missed. Never fails the caller. */
+export async function sincronizarZapSign(envelopeId: string) {
+  const r = await pool.query<{ modo: string; estado: DocuSignEstado }>('select modo, estado from "Creditos"."TBL_DOCUSIGN_ENVELOPES" where envelope_id = $1', [envelopeId]);
+  const s = r.rows[0];
+  if (!s || s.modo !== 'LIVE' || !zapsignActivo() || ['COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED'].includes(s.estado)) return;
+  await procesarZapSignWebhook({ token: envelopeId, event_type: 'consulta' }).catch(() => undefined);
+}
+
+/** Manual change from the admin. A real ZapSign document can only be voided here; the rest comes from ZapSign. */
+export async function cambiarEstadoSobre(input: TransitionInput) {
+  const r = await pool.query<{ modo: string }>('select modo from "Creditos"."TBL_DOCUSIGN_ENVELOPES" where envelope_id = $1', [input.envelopeId]);
+  if (r.rows[0]?.modo === 'LIVE') {
+    if (input.nuevoEstado !== 'VOIDED') throw new SecurityError('Este envío está en ZapSign: su estado cambia solo cuando el cliente firma o rechaza.', 409);
+    await zapsign('/refuse/', { doc_token: input.envelopeId, rejected_reason: input.motivo || 'Anulado desde NOMIA', notify_signer: true });
+  }
+  return transicionarEstadoSobre(input);
 }

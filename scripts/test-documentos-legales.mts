@@ -4,7 +4,19 @@ import '../src/config/env.ts';
 const { pesosEnLetras } = await import('../src/modules/documentos/variables-credito.ts');
 const { corregirContratoMutuo, CAMPOS_PAPELERIA } = await import('../src/modules/documentos/plantillas-legales.ts');
 for (const c of CAMPOS_PAPELERIA) assert.ok(c.pagina >= 1 && c.pagina <= 4 && c.x > 0 && c.x < 1 && c.y > 0 && c.y < 1 && c.tamanoFuente >= 5, c.etiqueta);
-const { tipoDeDocumentoCatalogo, documentosParaFirma, vistaPreviaDocumento } = await import('../src/modules/firmas/docusign.service.ts');
+const { tipoDeDocumentoCatalogo, documentosParaFirma, vistaPreviaDocumento, estadoZapSign, celularZapSign, unirPdfs } = await import('../src/modules/firmas/docusign.service.ts');
+// ZapSign: document/signer status → envelope state, Colombian mobile without country code, one merged PDF.
+assert.equal(estadoZapSign({ status: 'signed' }), 'COMPLETED');
+assert.equal(estadoZapSign({ status: 'refused' }), 'DECLINED');
+assert.equal(estadoZapSign({ status: 'pending', deleted: true }), 'VOIDED');
+assert.equal(estadoZapSign({ status: 'pending', signers: [{ status: 'link-opened' }] }), 'DELIVERED');
+assert.equal(estadoZapSign({ status: 'pending', signers: [{ status: 'new' }] }), 'SENT');
+assert.equal(celularZapSign('+57 300 123 4567'), '3001234567');
+{
+  const { PDFDocument } = await import('pdf-lib');
+  const pdf = async (n: number) => { const d = await PDFDocument.create(); for (let i = 0; i < n; i++) d.addPage(); return Buffer.from(await d.save()); };
+  assert.equal((await PDFDocument.load(await unirPdfs([await pdf(2), await pdf(3)]))).getPageCount(), 5);
+}
 const { pdfDePlantillaPorTipo } = await import('../src/modules/documentos/documentos.service.ts');
 const { pool } = await import('../src/lib/db.ts');
 
@@ -24,7 +36,7 @@ for (const [n, texto] of letras) assert.equal(pesosEnLetras(n), texto, String(n)
 const catalogo: Array<[string, string | null]> = [
   ['Pagare', 'PAGARE'], ['CONTRATO DE MUTUO CON DESCUENTO DIRECTO', 'CONTRATO'], ['Autorizacion descuento nomina', 'AUTORIZACION_DESCUENTO'],
   ['AUTORIZACION DE DESCUENTO POR NOMINA', 'AUTORIZACION_DESCUENTO'], ['SEGURO DE VIDA DEUDORES', 'SEGURO_VIDA'],
-  ['AUTORIZACION DE CONSULTA EN CENTRALES DE INFORMACION', 'AUTORIZACION_CENTRALES'], ['CONOCIMIENTO DEL CLIENTE - CONDICIONES DEL CREDITO', 'CONOCIMIENTO_CLIENTE'], ['Contrato de fianza', 'CONTRATO_FIANZA'], ['Papelería Coophumana (afiliación, fianza y pagaré)', 'PAPELERIA'],
+  ['AUTORIZACION DE CONSULTA EN CENTRALES DE INFORMACION', 'AUTORIZACION_CENTRALES'], ['CONOCIMIENTO DEL CLIENTE - CONDICIONES DEL CREDITO', 'CONOCIMIENTO_CLIENTE'], ['Contrato de fianza', 'PAPELERIA'], ['Papelería Coophumana (afiliación, fianza y pagaré)', 'PAPELERIA'],
   ['Cedula de ciudadania', null]
 ];
 for (const [nombre, tipo] of catalogo) assert.equal(tipoDeDocumentoCatalogo(nombre), tipo, nombre);

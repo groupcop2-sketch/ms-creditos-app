@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { assertAprobacionEmpresa } from '../creditos/visacion.js';
 import { requirePermisoEtapa } from '../creditos/permisos-etapa.js';
-import { crearSobreCredito, getCombinedSignedPdf, getDocumentoPdf, getSobreDetalle, listarSobres, procesarDocuSignWebhook, transicionarEstadoSobre, NOMBRE_TIPO, documentosParaFirma, vistaPreviaDocumento } from './docusign.service.js';
+import { crearSobreCredito, getCombinedSignedPdf, getDocumentoPdf, getSobreDetalle, sincronizarZapSign, listarSobres, procesarZapSignWebhook, cambiarEstadoSobre, zapsignActivo, NOMBRE_TIPO, documentosParaFirma, vistaPreviaDocumento } from './docusign.service.js';
 function requirePermission(permission) {
     return async (request, reply) => {
         const user = request.user;
@@ -29,33 +29,26 @@ const transitionSchema = z.object({
     payload: z.record(z.string(), z.unknown()).optional()
 });
 export async function docusignRoutes(app) {
-    // Webhook for DocuSign Connect (Public / Authenticated via Secret/HMAC)
+    // ZapSign webhook. Configure it in ZapSign with the header Authorization: Bearer <ZAPSIGN_WEBHOOK_SECRET>.
     app.post('/webhooks', async (request, reply) => {
-        const query = z.object({ secret: z.string().optional() }).parse(request.query);
-        const headerSecret = request.headers['x-docusign-secret'] || request.headers['x-docusign-signature-1'];
-        const receivedSecret = Array.isArray(headerSecret) ? headerSecret[0] : headerSecret;
-        if (env.DOCUSIGN_WEBHOOK_SECRET && query.secret && query.secret !== env.DOCUSIGN_WEBHOOK_SECRET) {
-            if (receivedSecret !== env.DOCUSIGN_WEBHOOK_SECRET) {
-                return reply.code(401).send({ message: 'Webhook DocuSign no autorizado' });
-            }
+        const secreto = env.ZAPSIGN_WEBHOOK_SECRET;
+        const recibido = request.headers.authorization ?? request.headers['x-zapsign-secret'];
+        if (secreto && recibido !== `Bearer ${secreto}` && recibido !== secreto) {
+            return reply.code(401).send({ message: 'Webhook de ZapSign no autorizado' });
         }
         const payload = z.record(z.string(), z.unknown()).parse(request.body ?? {});
-        const resultado = await procesarDocuSignWebhook(payload);
-        return { received: true, envelope: resultado };
+        return { received: true, resultado: await procesarZapSignWebhook(payload) };
     });
-    // Public/Protected configuration status
-    app.get('/config', async () => {
-        return {
-            simulationMode: env.DOCUSIGN_SIMULATION_MODE || !env.DOCUSIGN_ACCOUNT_ID,
-            accountIdConfigured: Boolean(env.DOCUSIGN_ACCOUNT_ID),
-            clientIdConfigured: Boolean(env.DOCUSIGN_CLIENT_ID),
-            authServer: env.DOCUSIGN_AUTH_SERVER,
-            basePath: env.DOCUSIGN_BASE_PATH,
-            webhookConfigured: Boolean(env.DOCUSIGN_WEBHOOK_SECRET),
-            documentosSoportados: ['PAGARE', 'CONTRATO', 'CARTA_INSTRUCCIONES'],
-            estadosMaquina: ['DRAFT', 'SENT', 'DELIVERED', 'COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED']
-        };
-    });
+    app.get('/config', async () => ({
+        proveedor: 'ZAPSIGN',
+        simulationMode: !zapsignActivo(),
+        sandbox: env.ZAPSIGN_API_URL.includes('sandbox'),
+        authServer: env.ZAPSIGN_API_URL,
+        basePath: env.ZAPSIGN_API_URL,
+        webhookConfigured: Boolean(env.ZAPSIGN_WEBHOOK_SECRET),
+        documentosSoportados: Object.keys(NOMBRE_TIPO),
+        estadosMaquina: ['DRAFT', 'SENT', 'DELIVERED', 'COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED']
+    }));
     // List all envelopes (with filters)
     app.get('/envelopes', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
         const query = z.object({
@@ -67,6 +60,7 @@ export async function docusignRoutes(app) {
     // Get Envelope Detail with documents and State Machine event log
     app.get('/envelopes/:envelopeId', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
         const params = z.object({ envelopeId: z.string() }).parse(request.params);
+        await sincronizarZapSign(params.envelopeId);
         return getSobreDetalle(params.envelopeId);
     });
     // Which documents the credit can send to signature, and which its product requires
@@ -93,7 +87,7 @@ export async function docusignRoutes(app) {
         const params = z.object({ envelopeId: z.string() }).parse(request.params);
         const body = transitionSchema.parse(request.body);
         const user = request.user;
-        return transicionarEstadoSobre({
+        return cambiarEstadoSobre({
             envelopeId: params.envelopeId,
             nuevoEstado: body.nuevoEstado,
             accion: body.accion || `CAMBIO_ESTADO_${body.nuevoEstado}`,
@@ -116,7 +110,7 @@ export async function docusignRoutes(app) {
             VOID: { estado: 'VOIDED', accion: 'SIMULAR_ANULACION_ADMIN', actor: 'ADMINISTRADOR' }
         };
         const target = actionMap[body.action];
-        return transicionarEstadoSobre({
+        return cambiarEstadoSobre({
             envelopeId: params.envelopeId,
             nuevoEstado: target.estado,
             accion: target.accion,
