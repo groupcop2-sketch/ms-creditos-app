@@ -53,7 +53,8 @@ export async function docusignRoutes(app: FastifyInstance) {
   // ZapSign webhook. Configure it in ZapSign with the header Authorization: Bearer <ZAPSIGN_WEBHOOK_SECRET>.
   app.post('/webhooks', async (request, reply) => {
     const secreto = env.ZAPSIGN_WEBHOOK_SECRET;
-    const recibido = request.headers.authorization ?? request.headers['x-zapsign-secret'];
+    // ZapSign's webhook form may not allow custom headers, so the secret can also come as ?clave= in the URL.
+    const recibido = request.headers.authorization ?? request.headers['x-zapsign-secret'] ?? (request.query as { clave?: string } | undefined)?.clave;
     if (secreto && recibido !== `Bearer ${secreto}` && recibido !== secreto) {
       return reply.code(401).send({ message: 'Webhook de ZapSign no autorizado' });
     }
