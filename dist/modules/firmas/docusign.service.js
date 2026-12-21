@@ -492,7 +492,9 @@ export async function cuentaZapSign(creditoId) {
     if (i.activa) {
         if (i.modoPrueba)
             return null;
-        return { token: (i.apiKey || i.clientId), url: i.urlBase || (i.ambiente?.toUpperCase() === 'SANDBOX' ? ZAPSIGN_URL.SANDBOX : ZAPSIGN_URL.PRODUCCION) };
+        // ZapSign has only two hosts: the free-text URL of the card just tells which one (it may come without https or /api/v1).
+        const sandbox = i.urlBase ? i.urlBase.includes('sandbox') : i.ambiente?.toUpperCase() === 'SANDBOX';
+        return { token: (i.apiKey || i.clientId).trim(), url: sandbox ? ZAPSIGN_URL.SANDBOX : ZAPSIGN_URL.PRODUCCION };
     }
     return env.ZAPSIGN_API_TOKEN ? { token: env.ZAPSIGN_API_TOKEN, url: env.ZAPSIGN_API_URL } : null;
 }
