@@ -21,6 +21,8 @@ import {
   anularDesembolsoCredito,
   anularLiquidacionDefinitiva,
   causarCredito,
+  causarCartera,
+  listarCausaciones,
   decideCredito,
   asignarFondeoCredito,
   getCreditoDocumentoArchivo,
@@ -359,6 +361,16 @@ export async function creditosRoutes(app: FastifyInstance) {
     const body = anulacionOperacionSchema.parse(request.body ?? {});
     const user = request.user as JwtUserPayload | undefined;
     return anularDesembolsoCredito(params.id, { ...body, usuarioId: user?.sub ? Number(user.sub) : null });
+  });
+
+  // Causación de fin de mes de toda la cartera; se opera desde Contabilidad. Simular solo exige lectura.
+  app.get('/causacion-cartera', { preHandler: [app.authenticate, requirePermission('contabilidad:read')] }, async () => listarCausaciones());
+  app.post('/causacion-cartera', { preHandler: [app.authenticate] }, async (request, reply) => {
+    const body = causacionSchema.extend({ fechaCorte: z.iso.date(), simular: z.boolean().default(false) }).parse(request.body);
+    const user = request.user as JwtUserPayload | undefined;
+    const permiso = body.simular ? 'contabilidad:read' : 'contabilidad:configuracion';
+    if (!user?.permissions?.includes(permiso)) return reply.code(403).send({ message: 'No tienes permisos para realizar esta accion' });
+    return causarCartera({ ...body, usuarioId: user?.sub ? Number(user.sub) : null });
   });
 
   app.post('/:id/causacion', { preHandler: [app.authenticate, requirePermission('creditos:create')] }, async (request) => {

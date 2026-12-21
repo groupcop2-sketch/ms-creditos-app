@@ -17,7 +17,6 @@ import {
   guardarDocumentoOBase64,
   parseBase64Image
 } from '../storage/s3.service.js';
-import { contabilidadService } from '../contabilidad/contabilidad.service.js';
 import { getConfigPlataforma, getLogo } from '../plataforma/plataforma.service.js';
 import { aplicarFianza, montoMaximoPrestamo, type FianzaElegida } from './propuesta-condiciones.js';
 import { construirCertificadoPdf, evaluarCertificados, nombreArchivoCertificado, type TipoCertificado } from './certificados.js';
@@ -751,6 +750,8 @@ async function ensureCreditoMovimientosContablesTable(client: ClientLike) {
     'fec_creacion timestamp without time zone not null default now()',
     ')'
   ].join(' '));
+  // Desglose por concepto que lee la contabilidad (ms-contable-app crea la misma columna)
+  await client.query('alter table "Creditos"."TBL_CREDITO_MOVIMIENTOS_CONTABLES" add column if not exists detalle jsonb null');
 }
 
 async function ensureCreditoPagoAplicacionesTable(client: ClientLike) {
@@ -772,7 +773,7 @@ async function ensureCreditoPagoAplicacionesTable(client: ClientLike) {
   ].join(' '));
 }
 
-async function registrarMovimientoContable(client: ClientLike, input: { creditoId: number; fecha: string; tipo: string; concepto: string; debito?: number; credito?: number; carteraCausada?: number; interesCausado?: number; moraCausada?: number; recaudoAplicado?: number; referenciaTipo?: string | null; referenciaId?: number | null; observacion?: string | null; usuarioId?: number | null }) {
+async function registrarMovimientoContable(client: ClientLike, input: { creditoId: number; fecha: string; tipo: string; concepto: string; debito?: number; credito?: number; carteraCausada?: number; interesCausado?: number; moraCausada?: number; recaudoAplicado?: number; referenciaTipo?: string | null; referenciaId?: number | null; observacion?: string | null; usuarioId?: number | null; detalle?: Record<string, number> | null }) {
   await ensureCreditoMovimientosContablesTable(client);
   const saldo = await client.query<{ saldo: string }>(
     `select coalesce(saldo_contable, 0)::numeric as saldo from "Creditos"."TBL_CREDITO_MOVIMIENTOS_CONTABLES" where id_credito = $1 order by fecha_movimiento desc, id_credito_movimiento desc limit 1`,
@@ -782,8 +783,8 @@ async function registrarMovimientoContable(client: ClientLike, input: { creditoI
   const credito = roundMoney(input.credito ?? 0);
   const saldoContable = roundMoney(Number(saldo.rows[0]?.saldo ?? 0) + debito - credito);
   await client.query(
-    `insert into "Creditos"."TBL_CREDITO_MOVIMIENTOS_CONTABLES" (id_credito, fecha_movimiento, tipo_movimiento, concepto, debito, credito, saldo_contable, cartera_causada, interes_causado, mora_causada, recaudo_aplicado, referencia_tipo, referencia_id, observacion, id_usuario) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
-    [input.creditoId, input.fecha, input.tipo, input.concepto, debito, credito, saldoContable, roundMoney(input.carteraCausada ?? 0), roundMoney(input.interesCausado ?? 0), roundMoney(input.moraCausada ?? 0), roundMoney(input.recaudoAplicado ?? 0), input.referenciaTipo ?? null, input.referenciaId ?? null, input.observacion?.trim() || null, input.usuarioId ?? null]
+    `insert into "Creditos"."TBL_CREDITO_MOVIMIENTOS_CONTABLES" (id_credito, fecha_movimiento, tipo_movimiento, concepto, debito, credito, saldo_contable, cartera_causada, interes_causado, mora_causada, recaudo_aplicado, referencia_tipo, referencia_id, observacion, id_usuario, detalle) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb)`,
+    [input.creditoId, input.fecha, input.tipo, input.concepto, debito, credito, saldoContable, roundMoney(input.carteraCausada ?? 0), roundMoney(input.interesCausado ?? 0), roundMoney(input.moraCausada ?? 0), roundMoney(input.recaudoAplicado ?? 0), input.referenciaTipo ?? null, input.referenciaId ?? null, input.observacion?.trim() || null, input.usuarioId ?? null, input.detalle ? JSON.stringify(input.detalle) : null]
   );
 }
 async function ensureCreditoHistorialTable(client: ClientLike) {
@@ -1130,10 +1131,7 @@ function diffDays(start: Date, end: Date) {
   return Math.max(0, Math.floor((endUtc - startUtc) / 86400000));
 }
 
-export async function recalcularMoraCredito(client: ClientLike, creditoId: number) {
-  await ensureCreditoCuotasTable(client);
-  await ensureCalendarioParamColumns(client);
-
+async function configMora(client: ClientLike, creditoId: number) {
   const config = await client.query<{ tasa_mora_mensual: string | null; mora_despues_vencimiento: number | null }>(
     `select p.tasa_mora_mensual, p.mora_despues_vencimiento
      from "Creditos"."TBL_CREDITOS" c
@@ -1142,8 +1140,22 @@ export async function recalcularMoraCredito(client: ClientLike, creditoId: numbe
      limit 1`,
     [creditoId]
   );
-  const tasaMoraMensual = Number(config.rows[0]?.tasa_mora_mensual ?? 2);
-  const diasGraciaMora = Number(config.rows[0]?.mora_despues_vencimiento ?? 0);
+  return { tasaMoraMensual: Number(config.rows[0]?.tasa_mora_mensual ?? 2), diasGraciaMora: Number(config.rows[0]?.mora_despues_vencimiento ?? 0) };
+}
+
+/** Mora de una cuota no pagada a una fecha: tasa mensual / 30 por día, después de los días de gracia. */
+function moraCuota(cuota: CreditoCuotaRow, hasta: Date, { tasaMoraMensual, diasGraciaMora }: { tasaMoraMensual: number; diasGraciaMora: number }) {
+  const diasMora = Math.max(0, diffDays(parseLocalDate(cuota.fecha_vencimiento), hasta) - diasGraciaMora);
+  const valorPagadoSinMora = Math.max(0, Number(cuota.valor_pagado) - Number(cuota.mora_pagada));
+  const baseMora = Math.max(0, Number(cuota.valor_cuota) - valorPagadoSinMora);
+  return { diasMora, valorMora: diasMora > 0 ? roundMoney(baseMora * (tasaMoraMensual / 100) / 30 * diasMora) : 0 };
+}
+
+export async function recalcularMoraCredito(client: ClientLike, creditoId: number) {
+  await ensureCreditoCuotasTable(client);
+  await ensureCalendarioParamColumns(client);
+
+  const config = await configMora(client, creditoId);
   const today = parseLocalDate(formatLocalDate(new Date()));
 
   const cuotas = await client.query<CreditoCuotaRow>(
@@ -1165,13 +1177,8 @@ export async function recalcularMoraCredito(client: ClientLike, creditoId: numbe
       continue;
     }
 
-    const vencimiento = parseLocalDate(cuota.fecha_vencimiento);
     const pagoOportuno = parseLocalDate(cuota.fecha_pago_oportuno);
-    const diasVencidos = diffDays(vencimiento, today);
-    const diasMora = Math.max(0, diasVencidos - diasGraciaMora);
-    const valorPagadoSinMora = Math.max(0, Number(cuota.valor_pagado) - Number(cuota.mora_pagada));
-    const baseMora = Math.max(0, Number(cuota.valor_cuota) - valorPagadoSinMora);
-    const valorMora = diasMora > 0 ? roundMoney(baseMora * (tasaMoraMensual / 100) / 30 * diasMora) : 0;
+    const { diasMora, valorMora } = moraCuota(cuota, today, config);
     const tieneAbono = Number(cuota.valor_pagado) > 0;
     const estado = diasMora > 0
       ? 'EN_MORA'
@@ -2652,6 +2659,12 @@ export async function aplicarPagoCreditoTx(client: ClientLike, creditoId: number
   );
 
   let restante = roundMoney(input.valorPago);
+  // Desglose contable del pago; *_CAUSADO es la parte que ya se había causado (cuenta por cobrar en contabilidad)
+  const detalle = { CAPITAL: 0, INTERES: 0, INTERES_CAUSADO: 0, MORA: 0, MORA_CAUSADA: 0, CARGOS: 0, CARGOS_CAUSADOS: 0 };
+  const separarCausado = (aplicado: number, causado: unknown, pagado: unknown) => {
+    const yaCausado = Math.min(aplicado, Math.max(0, Number(causado ?? 0) - Number(pagado ?? 0)));
+    return [roundMoney(aplicado - yaCausado), roundMoney(yaCausado)] as const;
+  };
   for (const cuota of cuotas.rows) {
     if (restante <= 0) break;
 
@@ -2674,6 +2687,16 @@ export async function aplicarPagoCreditoTx(client: ClientLike, creditoId: number
     const interesAplicado = Math.min(porAplicar, interesPendiente);
     porAplicar = roundMoney(porAplicar - interesAplicado);
     const capitalAplicado = Math.min(porAplicar, capitalPendiente);
+    const [interesSinCausar, interesCausado] = separarCausado(interesAplicado, cuota.interes_causado, cuota.interes_pagado);
+    const [moraSinCausar, moraCausada] = separarCausado(moraAplicada, cuota.mora_causada, cuota.mora_pagada);
+    const [cargosSinCausar, cargosCausados] = separarCausado(cargosAplicados, cuota.cargos_causados, cuota.cargos_pagados);
+    detalle.CAPITAL = roundMoney(detalle.CAPITAL + capitalAplicado);
+    detalle.INTERES = roundMoney(detalle.INTERES + interesSinCausar);
+    detalle.INTERES_CAUSADO = roundMoney(detalle.INTERES_CAUSADO + interesCausado);
+    detalle.MORA = roundMoney(detalle.MORA + moraSinCausar);
+    detalle.MORA_CAUSADA = roundMoney(detalle.MORA_CAUSADA + moraCausada);
+    detalle.CARGOS = roundMoney(detalle.CARGOS + cargosSinCausar);
+    detalle.CARGOS_CAUSADOS = roundMoney(detalle.CARGOS_CAUSADOS + cargosCausados);
 
     await client.query(
       `update "Creditos"."TBL_CREDITO_CUOTAS"
@@ -2752,25 +2775,9 @@ export async function aplicarPagoCreditoTx(client: ClientLike, creditoId: number
       referenciaTipo: 'PAGO',
       referenciaId: pagoCreado.rows[0].id_credito_pago,
       observacion: input.referenciaPago?.trim() || input.observacion?.trim() || null,
-      usuarioId: input.usuarioId
+      usuarioId: input.usuarioId,
+      detalle // ms-contable-app lo contabiliza junto con el saldo a favor del pago
     });
-
-    // PASO 9 ARQUITECTURA: Financiera -> Contabilidad (Aplica pago a capital, intereses, seguros y cargos)
-    try {
-      await contabilidadService.registrarRecaudoContable({
-        creditoId,
-        consecutivo: credito.rows[0].consecutivo || `CR-${creditoId}`,
-        referenciaPago: input.referenciaPago?.trim() || `PG-${pagoCreado.rows[0].id_credito_pago}`,
-        totalRecaudado: valorAplicado,
-        capitalAplicado: roundMoney(valorAplicado * 0.70), // Estimación o desglose directo
-        interesAplicado: roundMoney(valorAplicado * 0.25),
-        seguroAplicado: roundMoney(valorAplicado * 0.05),
-        fechaPago: input.fechaPago,
-        observacion: input.observacion?.trim() || `Recaudo nómina aplicado`
-      });
-    } catch (contabErr: any) {
-      console.warn('⚠️ [Contabilidad] Registro de recaudo en NexusERP diferido:', contabErr.message);
-    }
   }
 
   await addCreditoHistory(
@@ -3150,13 +3157,14 @@ export async function registrarDesembolso(creditoId: number, input: RegistrarDes
       const c = cuentaEgreso.rows[0];
       const medioPago = `${c.banco} - ${c.tipo_cuenta} ${c.numero_cuenta}`;
       const referenciaPago = input.referenciaPago?.trim() || numeroEgreso;
-      await client.query(
+      const desembolsoCreado = await client.query<{ id_credito_desembolso: number }>(
         `insert into "Creditos"."TBL_CREDITO_DESEMBOLSOS" (
           id_credito, valor_desembolso, fecha_desembolso, banco_destino,
           tipo_cuenta, numero_cuenta, referencia_pago, numero_orden, estado_desembolso,
           fecha_orden, fecha_ejecucion, comprobante_pago, observacion, id_usuario,
           numero_egreso, id_cuenta_egreso, medio_pago, fecha_consignacion
-        ) values ($1,$2,$3,$4,$5,$6,$7,$8,'EJECUTADO',current_date,$3,$9,$10,$11,$12,$13,$14,$15)`,
+        ) values ($1,$2,$3,$4,$5,$6,$7,$8,'EJECUTADO',current_date,$3,$9,$10,$11,$12,$13,$14,$15)
+        returning id_credito_desembolso`,
         [
           creditoId,
           roundMoney(input.valorDesembolso),
@@ -3204,25 +3212,11 @@ export async function registrarDesembolso(creditoId: number, input: RegistrarDes
         debito: valorCartera,
         carteraCausada: valorCartera,
         referenciaTipo: 'DESEMBOLSO',
-        referenciaId: null,
+        // ms-contable-app desglosa el desembolso desde aquí y lo cruza con su anulación (REVERSO_DESEMBOLSO)
+        referenciaId: desembolsoCreado.rows[0].id_credito_desembolso,
         observacion: numeroOrden,
         usuarioId: input.usuarioId
       });
-
-      // PASO 7 ARQUITECTURA: Financiera -> Contabilidad (Registra desembolso, cartera e intereses por devengar)
-      try {
-        await contabilidadService.registrarDesembolsoContable({
-          creditoId,
-          consecutivo: credito.rows[0].consecutivo || `CR-${creditoId}`,
-          montoPrincipal: valorCartera,
-          comisionOriginacion: Math.max(0, valorCartera - roundMoney(input.valorDesembolso)),
-          montoDesembolsadoNeto: roundMoney(input.valorDesembolso),
-          fechaDesembolso: input.fechaDesembolso,
-          observacion: `Orden ${numeroOrden}`
-        });
-      } catch (contabErr: any) {
-        console.warn('⚠️ [Contabilidad] Registro en NexusERP diferido:', contabErr.message);
-      }
 
       await addCreditoHistory(
         client,
@@ -3248,69 +3242,148 @@ export async function causarCredito(creditoId: number, input: CausarCreditoInput
   return withClient(async (client) => {
     await client.query('begin');
     try {
-      await ensureCreditoHistorialTable(client);
-      await ensureCreditoCuotasTable(client);
-      await ensureCreditoMovimientosContablesTable(client);
-      if (!input.fechaCorte) throw new SecurityError('La fecha de corte de causacion es obligatoria', 400);
-      const credito = await client.query<CreditoRow>(`${creditoSelect} where c.id_credito = $1 for update of c`, [creditoId]);
-      if (!credito.rowCount) throw new SecurityError('Solicitud de credito no encontrada', 404);
-      await recalcularMoraCredito(client, creditoId);
-      const cuotas = await client.query<CreditoCuotaRow>(
-        `select * from "Creditos"."TBL_CREDITO_CUOTAS"
-         where id_credito = $1 and fecha_corte <= $2::date and estado <> 'PAGADA'
-         order by numero_cuota for update`,
-        [creditoId, input.fechaCorte]
-      );
-      let capital = 0;
-      let interes = 0;
-      let cargos = 0;
-      let mora = 0;
-      let cuotasCausadas = 0;
-      for (const cuota of cuotas.rows) {
-        const capitalPendiente = Math.max(0, Number(cuota.capital) - Number(cuota.capital_causado ?? 0));
-        const interesPendiente = Math.max(0, Number(cuota.interes) - Number(cuota.interes_causado ?? 0));
-        const cargosPendientes = Math.max(0, Number(cuota.cargos) - Number(cuota.cargos_causados ?? 0));
-        const moraPendiente = Math.max(0, Number(cuota.valor_mora) - Number(cuota.mora_causada ?? 0));
-        if (capitalPendiente + interesPendiente + cargosPendientes + moraPendiente <= 0) continue;
-        await client.query(
-          `update "Creditos"."TBL_CREDITO_CUOTAS"
-           set capital_causado = capital_causado + $2,
-               interes_causado = interes_causado + $3,
-               cargos_causados = cargos_causados + $4,
-               mora_causada = mora_causada + $5,
-               fecha_causacion = $6
-           where id_credito_cuota = $1`,
-          [cuota.id_credito_cuota, roundMoney(capitalPendiente), roundMoney(interesPendiente), roundMoney(cargosPendientes), roundMoney(moraPendiente), input.fechaCorte]
-        );
-        capital += capitalPendiente;
-        interes += interesPendiente;
-        cargos += cargosPendientes;
-        mora += moraPendiente;
-        cuotasCausadas += 1;
-      }
-      const total = roundMoney(capital + interes + cargos + mora);
-      if (total <= 0) throw new SecurityError('No hay valores pendientes por causar hasta la fecha indicada', 400);
-      await registrarMovimientoContable(client, {
-        creditoId,
-        fecha: input.fechaCorte,
-        tipo: 'CAUSACION',
-        concepto: 'Causacion periodica de cartera',
-        debito: total,
-        carteraCausada: roundMoney(capital + cargos),
-        interesCausado: roundMoney(interes),
-        moraCausada: roundMoney(mora),
-        referenciaTipo: 'CAUSACION',
-        referenciaId: null,
-        observacion: input.observacion?.trim() || `Causacion de ${cuotasCausadas} cuotas`,
-        usuarioId: input.usuarioId
-      });
-      await addCreditoHistory(client, creditoId, null, 'CAUSACION_CARTERA', null, 'CAUSADO', input.observacion?.trim() || `Causacion ${input.fechaCorte}: ${total}`, input.usuarioId);
+      await ensureCausacion(client);
+      const r = await causarCreditoTx(client, creditoId, input);
+      if (!r) throw new SecurityError('No hay valores pendientes por causar hasta la fecha indicada', 400);
       await client.query('commit');
       return getCreditoExpediente(creditoId);
     } catch (error) {
       await client.query('rollback');
       throw error;
     }
+  });
+}
+
+async function ensureCausacion(client: ClientLike) {
+  await ensureCreditoHistorialTable(client);
+  await ensureCreditoCuotasTable(client);
+  await ensureCreditoMovimientosContablesTable(client);
+}
+
+/** Causa lo pendiente de las cuotas con corte hasta la fecha; la mora, calculada a esa fecha. null si no hay nada que causar. */
+async function causarCreditoTx(client: ClientLike, creditoId: number, input: CausarCreditoInput) {
+  if (!input.fechaCorte) throw new SecurityError('La fecha de corte de causacion es obligatoria', 400);
+  if (input.fechaCorte > formatLocalDate(new Date())) throw new SecurityError('La fecha de corte no puede ser futura', 400);
+  const credito = await client.query<CreditoRow>(`${creditoSelect} where c.id_credito = $1 for update of c`, [creditoId]);
+  if (!credito.rowCount) throw new SecurityError('Solicitud de credito no encontrada', 404);
+  const config = await configMora(client, creditoId);
+  const corte = parseLocalDate(input.fechaCorte);
+  const cuotas = await client.query<CreditoCuotaRow>(
+    `select * from "Creditos"."TBL_CREDITO_CUOTAS"
+     where id_credito = $1 and fecha_corte <= $2::date and estado <> 'PAGADA'
+     order by numero_cuota for update`,
+    [creditoId, input.fechaCorte]
+  );
+  let capital = 0;
+  let interes = 0;
+  let cargos = 0;
+  let mora = 0;
+  let cuotasCausadas = 0;
+  for (const cuota of cuotas.rows) {
+    const capitalPendiente = Math.max(0, Number(cuota.capital) - Number(cuota.capital_causado ?? 0));
+    const interesPendiente = Math.max(0, Number(cuota.interes) - Number(cuota.interes_causado ?? 0));
+    const cargosPendientes = Math.max(0, Number(cuota.cargos) - Number(cuota.cargos_causados ?? 0));
+    // Mora corrida hasta el corte (no hasta hoy): la de días posteriores se causa en el siguiente corte
+    const moraPendiente = Math.max(0, moraCuota(cuota, corte, config).valorMora - Number(cuota.mora_causada ?? 0));
+    if (capitalPendiente + interesPendiente + cargosPendientes + moraPendiente <= 0) continue;
+    await client.query(
+      `update "Creditos"."TBL_CREDITO_CUOTAS"
+       set capital_causado = capital_causado + $2,
+           interes_causado = interes_causado + $3,
+           cargos_causados = cargos_causados + $4,
+           mora_causada = mora_causada + $5,
+           fecha_causacion = $6
+       where id_credito_cuota = $1`,
+      [cuota.id_credito_cuota, roundMoney(capitalPendiente), roundMoney(interesPendiente), roundMoney(cargosPendientes), roundMoney(moraPendiente), input.fechaCorte]
+    );
+    capital += capitalPendiente;
+    interes += interesPendiente;
+    cargos += cargosPendientes;
+    mora += moraPendiente;
+    cuotasCausadas += 1;
+  }
+  const total = roundMoney(capital + interes + cargos + mora);
+  if (total <= 0) return null;
+  await registrarMovimientoContable(client, {
+    creditoId,
+    fecha: input.fechaCorte,
+    tipo: 'CAUSACION',
+    concepto: 'Causacion periodica de cartera',
+    debito: total,
+    carteraCausada: roundMoney(capital + cargos),
+    interesCausado: roundMoney(interes),
+    moraCausada: roundMoney(mora),
+    referenciaTipo: 'CAUSACION',
+    referenciaId: null,
+    observacion: input.observacion?.trim() || `Causacion de ${cuotasCausadas} cuotas`,
+    usuarioId: input.usuarioId,
+    // El capital causado no genera asiento: ya está en la cartera desde el desembolso
+    detalle: { INTERES: roundMoney(interes), MORA: roundMoney(mora), CARGOS: roundMoney(cargos) }
+  });
+  await addCreditoHistory(client, creditoId, null, 'CAUSACION_CARTERA', null, 'CAUSADO', input.observacion?.trim() || `Causacion ${input.fechaCorte}: ${total}`, input.usuarioId);
+  return { cuotas: cuotasCausadas, capital: roundMoney(capital), interes: roundMoney(interes), mora: roundMoney(mora), cargos: roundMoney(cargos), total };
+}
+
+export type ResultadoCausacionCredito = {
+  creditoId: number; consecutivo: string | null; cliente: string | null; cuotas: number;
+  capital: number; interes: number; mora: number; cargos: number; total: number; error?: string;
+};
+
+/**
+ * Causación de fin de mes de toda la cartera desembolsada: cada crédito en su propia transacción,
+ * para que un error no detenga los demás y una nueva corrida retome solo lo pendiente.
+ * Con simular, cada transacción se deshace: muestra exactamente lo que causaría.
+ */
+export async function causarCartera(input: CausarCreditoInput & { simular?: boolean }) {
+  if (input.fechaCorte > formatLocalDate(new Date())) throw new SecurityError('La fecha de corte no puede ser futura', 400);
+  return withClient(async (client) => {
+    await ensureCausacion(client);
+    const candidatos = await client.query<{ id_credito: number; consecutivo: string | null; cliente: string | null }>(
+      `select c.id_credito, c.consecutivo, c.v_nombre_cliente as cliente
+       from "Creditos"."TBL_CREDITOS" c
+       where c.v_estado_solicitud = 'DESEMBOLSADO'
+         and exists (select 1 from "Creditos"."TBL_CREDITO_CUOTAS" q
+                     where q.id_credito = c.id_credito and q.fecha_corte <= $1::date and q.estado <> 'PAGADA'
+                       and (q.capital > q.capital_causado or q.interes > q.interes_causado or q.cargos > q.cargos_causados or q.fecha_vencimiento < $1::date))
+       order by c.id_credito`,
+      [input.fechaCorte]
+    );
+    const creditos: ResultadoCausacionCredito[] = [];
+    for (const c of candidatos.rows) {
+      const base = { creditoId: c.id_credito, consecutivo: c.consecutivo, cliente: c.cliente };
+      await client.query('begin');
+      try {
+        const r = await causarCreditoTx(client, c.id_credito, input);
+        await client.query(input.simular ? 'rollback' : 'commit');
+        if (r) creditos.push({ ...base, ...r });
+      } catch (error) {
+        await client.query('rollback');
+        creditos.push({ ...base, cuotas: 0, capital: 0, interes: 0, mora: 0, cargos: 0, total: 0, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const suma = (k: 'capital' | 'interes' | 'mora' | 'cargos' | 'total') => roundMoney(creditos.reduce((s, r) => s + r[k], 0));
+    return {
+      fechaCorte: input.fechaCorte, simulada: Boolean(input.simular), creditos,
+      totales: { creditos: creditos.filter((r) => !r.error).length, errores: creditos.filter((r) => r.error).length, capital: suma('capital'), interes: suma('interes'), mora: suma('mora'), cargos: suma('cargos'), total: suma('total') }
+    };
+  });
+}
+
+/** Causaciones registradas, agrupadas por fecha de corte (incluye las hechas crédito por crédito). */
+export async function listarCausaciones() {
+  return withClient(async (client) => {
+    await ensureCreditoMovimientosContablesTable(client);
+    const r = await client.query<{ fecha: string; creditos: number; interes: number; mora: number; cargos: number; total: number }>(
+      `select fecha_movimiento::date::text as fecha, count(distinct id_credito)::int as creditos,
+              coalesce(sum((detalle->>'INTERES')::numeric), sum(interes_causado))::float8 as interes,
+              coalesce(sum((detalle->>'MORA')::numeric), sum(mora_causada))::float8 as mora,
+              coalesce(sum((detalle->>'CARGOS')::numeric), 0)::float8 as cargos,
+              sum(debito)::float8 as total
+       from "Creditos"."TBL_CREDITO_MOVIMIENTOS_CONTABLES"
+       where tipo_movimiento = 'CAUSACION'
+       group by 1 order by 1 desc limit 36`
+    );
+    return r.rows;
   });
 }
 export async function anularLiquidacionDefinitiva(liquidacionId: number, input: AnularOperacionCreditoInput = {}) {

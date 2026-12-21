@@ -8,6 +8,8 @@ import { pool } from '../../lib/db.js';
 export type ItemMenu = { codigo: string; nombre: string; grupo: string; requiere: string[]; semilla: string };
 const CONFIG = { requiere: ['productos-creditos:read'], semilla: 'productos-creditos:read' };
 const credito = (codigo: string, nombre: string) => ({ codigo, nombre, grupo: 'Créditos', ...CONFIG });
+// Submódulos de Contabilidad; semilla: los roles que ya tenían contabilidad:read (lo siembra ms-contable-app)
+const contable = (submodulo: string, nombre: string) => ({ codigo: `contabilidad-${submodulo}`, nombre, grupo: 'Contabilidad', requiere: ['contabilidad:read'], semilla: 'contabilidad:read' });
 const financiera = (codigo: string, nombre: string) => ({ codigo, nombre, grupo: 'Configuración financiera', ...CONFIG });
 
 export const MENU: ItemMenu[] = [
@@ -17,6 +19,15 @@ export const MENU: ItemMenu[] = [
   { codigo: 'empresas', nombre: 'Empresas', grupo: 'General', requiere: ['empresas:read', 'empresas:employees:read'], semilla: 'empresas:read' },
   { codigo: 'socios', nombre: 'Socios', grupo: 'General', requiere: ['socios:read', 'socios:investments:read'], semilla: 'socios:read' },
   { codigo: 'recaudo', nombre: 'Pagos y facturación', grupo: 'General', requiere: ['recaudo:read'], semilla: 'recaudo:read' },
+  contable('comprobantes', 'Comprobantes'),
+  contable('tesoreria', 'Tesorería'),
+  contable('diario', 'Libro diario'),
+  contable('mayor', 'Libro mayor'),
+  contable('balance', 'Balance de comprobación'),
+  contable('cierre', 'Cierre y estados financieros'),
+  contable('plan', 'Plan de cuentas'),
+  contable('integracion', 'Integración con Créditos'),
+  contable('parametros', 'Parámetros contables'),
   { codigo: 'reportes', nombre: 'Reporte de créditos', grupo: 'General', requiere: ['creditos:read'], semilla: 'empresas:read' },
   { codigo: 'solicitudes', nombre: 'Solicitudes', grupo: 'Créditos', requiere: ['creditos:read'], semilla: 'creditos:read' },
   { codigo: 'simulacion', nombre: 'Simulación', grupo: 'Créditos', requiere: ['creditos:read'], semilla: 'creditos:read' },
