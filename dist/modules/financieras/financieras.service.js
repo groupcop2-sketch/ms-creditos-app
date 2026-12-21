@@ -50,6 +50,10 @@ export async function ensureFinancieraTables() {
       constraint uq_financiera_integracion unique (id_financiera, id_integracion)
     );
 
+    -- DocuSign was replaced by ZapSign: keep the row (and each financiera's switch) under the new code.
+    update "Creditos"."TBL_INTEGRACIONES" set codigo = 'ZAPSIGN'
+    where codigo = 'DOCUSIGN' and not exists (select 1 from "Creditos"."TBL_INTEGRACIONES" where codigo = 'ZAPSIGN');
+
     insert into "Creditos"."TBL_INTEGRACIONES" (codigo, nombre, tipo, descripcion, url_base, configuracion_schema, ind_activo)
     values
       (
@@ -62,12 +66,12 @@ export async function ensureFinancieraTables() {
         true
       ),
       (
-        'DOCUSIGN',
-        'DocuSign eSignature',
+        'ZAPSIGN',
+        'ZapSign',
         'FIRMA_DIGITAL',
-        'Firma electrónica de pagaré, libranza y autorizaciones legales mediante sobres DocuSign.',
-        'https://account-d.docusign.com',
-        '{"campos": ["integration_key", "secret_key", "account_id", "base_uri"]}'::jsonb,
+        'Firma electrónica del paquete de documentos del crédito (un solo PDF) y del pagaré aparte mediante ZapSign.',
+        'https://api.zapsign.com.br/api/v1',
+        '{"campos": ["api_token", "base_url"]}'::jsonb,
         true
       ),
       (
@@ -389,6 +393,7 @@ export async function verificarIntegracionActiva(codigoIntegracion, creditoId, i
         webhookUrl: row.webhook_url,
         ambiente: row.ambiente || 'PRODUCCION',
         urlBase,
-        datosConexion: row.datos_conexion || {}
+        datosConexion: row.datos_conexion || {},
+        modoPrueba: Boolean(row.ind_modo_prueba)
     };
 }

@@ -48,7 +48,7 @@ assert.match(contrato, /Es la empresa \{\{originadora\.razon_social\}\}.*tributa
 // Against the database (read only): every type is listed once, and a type without a published template gives no PDF.
 const credito = (await pool.query(`select id_credito from "Creditos"."TBL_CREDITOS" order by id_credito desc limit 1`)).rows[0].id_credito;
 const docs = await documentosParaFirma(credito);
-assert.deepEqual(docs.map((d) => d.tipo).sort(), ['AUTORIZACION_CENTRALES', 'AUTORIZACION_DESCUENTO', 'CONOCIMIENTO_CLIENTE', 'CONTRATO', 'CONTRATO_FIANZA', 'PAGARE', 'PAPELERIA', 'SEGURO_VIDA']);
+assert.deepEqual(docs.map((d) => d.tipo).sort(), ['AUTORIZACION_CENTRALES', 'AUTORIZACION_DESCUENTO', 'CONOCIMIENTO_CLIENTE', 'CONTRATO', 'PAGARE', 'PAPELERIA', 'SEGURO_VIDA']);
 assert.ok(docs.every((d) => ['PUBLICADA', 'GENERICA', 'FALTA'].includes(d.plantilla)));
 assert.equal(await pdfDePlantillaPorTipo('TIPO_QUE_NO_EXISTE', credito), null);
 // Preview: the catalog name gives the same PDF the envelope would carry; uploaded documents have none.

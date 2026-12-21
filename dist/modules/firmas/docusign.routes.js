@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { assertAprobacionEmpresa } from '../creditos/visacion.js';
 import { requirePermisoEtapa } from '../creditos/permisos-etapa.js';
-import { crearSobreCredito, getCombinedSignedPdf, getDocumentoPdf, getSobreDetalle, sincronizarZapSign, listarSobres, procesarZapSignWebhook, cambiarEstadoSobre, zapsignActivo, NOMBRE_TIPO, documentosParaFirma, vistaPreviaDocumento } from './docusign.service.js';
+import { crearSobreCredito, getCombinedSignedPdf, getDocumentoPdf, getSobreDetalle, sincronizarZapSign, listarSobres, procesarZapSignWebhook, cambiarEstadoSobre, cuentaZapSign, NOMBRE_TIPO, documentosParaFirma, vistaPreviaDocumento } from './docusign.service.js';
 function requirePermission(permission) {
     return async (request, reply) => {
         const user = request.user;
@@ -40,16 +40,20 @@ export async function docusignRoutes(app) {
         const payload = z.record(z.string(), z.unknown()).parse(request.body ?? {});
         return { received: true, resultado: await procesarZapSignWebhook(payload) };
     });
-    app.get('/config', async () => ({
-        proveedor: 'ZAPSIGN',
-        simulationMode: !zapsignActivo(),
-        sandbox: env.ZAPSIGN_API_URL.includes('sandbox'),
-        authServer: env.ZAPSIGN_API_URL,
-        basePath: env.ZAPSIGN_API_URL,
-        webhookConfigured: Boolean(env.ZAPSIGN_WEBHOOK_SECRET),
-        documentosSoportados: Object.keys(NOMBRE_TIPO),
-        estadosMaquina: ['DRAFT', 'SENT', 'DELIVERED', 'COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED']
-    }));
+    // Account of the default financiera (or the env token): what a credit without its own financiera would use.
+    app.get('/config', async () => {
+        const cuenta = await cuentaZapSign();
+        return {
+            proveedor: 'ZAPSIGN',
+            simulationMode: !cuenta,
+            sandbox: Boolean(cuenta?.url.includes('sandbox')),
+            authServer: cuenta?.url ?? null,
+            basePath: cuenta?.url ?? null,
+            webhookConfigured: Boolean(env.ZAPSIGN_WEBHOOK_SECRET),
+            documentosSoportados: Object.keys(NOMBRE_TIPO),
+            estadosMaquina: ['DRAFT', 'SENT', 'DELIVERED', 'COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED']
+        };
+    });
     // List all envelopes (with filters)
     app.get('/envelopes', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
         const query = z.object({

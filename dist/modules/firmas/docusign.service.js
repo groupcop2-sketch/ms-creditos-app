@@ -6,6 +6,7 @@ import { sendMail } from '../../lib/mailer.js';
 import { SecurityError } from '../security/security.service.js';
 import { baseEnlacesPortal } from '../plataforma/plataforma.service.js';
 import { pdfDePlantillaPorTipo } from '../documentos/documentos.service.js';
+import { verificarIntegracionActiva } from '../financieras/financieras.service.js';
 export const NOMBRE_TIPO = {
     CONTRATO: 'el contrato de mutuo',
     PAGARE: 'el pagaré y carta de instrucciones',
@@ -485,18 +486,20 @@ async function generateSeguroVidaPdf(credito, firmante) {
     const pdfBytes = await pdfDoc.save();
     return Buffer.from(pdfBytes);
 }
-// ----------------------------------------------------
-// DOCUSIGN REST API CLIENT (REAL & SIMULATION FALLBACK)
-// ----------------------------------------------------
-// ----------------------------------------------------
-// ZAPSIGN: the package travels as one PDF and the client signs from the link ZapSign returns.
-// Without ZAPSIGN_API_TOKEN it runs in simulation (nothing leaves the platform).
-// ----------------------------------------------------
-export const zapsignActivo = () => Boolean(env.ZAPSIGN_API_TOKEN);
-async function zapsign(ruta, cuerpo) {
-    const res = await fetch(`${env.ZAPSIGN_API_URL.replace(/\/$/, '')}${ruta}`, {
+const ZAPSIGN_URL = { SANDBOX: 'https://sandbox.api.zapsign.com.br/api/v1', PRODUCCION: 'https://api.zapsign.com.br/api/v1' };
+export async function cuentaZapSign(creditoId) {
+    const i = await verificarIntegracionActiva('ZAPSIGN', creditoId);
+    if (i.activa) {
+        if (i.modoPrueba)
+            return null;
+        return { token: (i.apiKey || i.clientId), url: i.urlBase || (i.ambiente?.toUpperCase() === 'SANDBOX' ? ZAPSIGN_URL.SANDBOX : ZAPSIGN_URL.PRODUCCION) };
+    }
+    return env.ZAPSIGN_API_TOKEN ? { token: env.ZAPSIGN_API_TOKEN, url: env.ZAPSIGN_API_URL } : null;
+}
+async function zapsign(cuenta, ruta, cuerpo) {
+    const res = await fetch(`${cuenta.url.replace(/\/$/, '')}${ruta}`, {
         method: cuerpo ? 'POST' : 'GET',
-        headers: { Authorization: `Bearer ${env.ZAPSIGN_API_TOKEN}`, 'Content-Type': 'application/json', 'User-Agent': 'NOMIA' },
+        headers: { Authorization: `Bearer ${cuenta.token}`, 'Content-Type': 'application/json', 'User-Agent': 'NOMIA' },
         body: cuerpo ? JSON.stringify(cuerpo) : undefined
     });
     const body = await res.json().catch(() => ({}));
@@ -527,12 +530,12 @@ export function estadoZapSign(doc) {
         return 'VOIDED';
     return doc.signers?.some((f) => f.status && f.status !== 'new') ? 'DELIVERED' : 'SENT';
 }
-async function enviarAZapSign(p) {
-    if (!zapsignActivo()) {
+async function enviarAZapSign(cuenta, p) {
+    if (!cuenta) {
         const envelopeId = `SIM-${crypto.randomUUID().slice(0, 18).toUpperCase()}`;
         return { envelopeId, signUrl: `${await baseEnlacesPortal()}/portal?firma=${envelopeId}`, mode: 'SIMULACION' };
     }
-    const doc = await zapsign('/docs/', {
+    const doc = await zapsign(cuenta, '/docs/', {
         name: p.nombre.slice(0, 255),
         base64_pdf: p.pdf.toString('base64'),
         lang: 'es',
@@ -552,8 +555,8 @@ async function enviarAZapSign(p) {
     return { envelopeId: doc.token, signUrl, mode: 'LIVE' };
 }
 /** The document as ZapSign has it now; the signed PDF comes with it when it is complete. */
-async function consultarZapSign(token) {
-    const doc = await zapsign(`/docs/${encodeURIComponent(token)}/`);
+async function consultarZapSign(cuenta, token) {
+    const doc = await zapsign(cuenta, `/docs/${encodeURIComponent(token)}/`);
     const estado = estadoZapSign(doc);
     let pdfFirmado;
     if (estado === 'COMPLETED' && doc.signed_file) {
@@ -597,7 +600,8 @@ export async function documentosParaFirma(creditoId) {
     ]);
     const requeridos = new Set(producto.rows.map((r) => tipoDeDocumentoCatalogo(r.nombre)).filter(Boolean));
     const publicadas = new Set(plantillas.rows.map((r) => r.tipo));
-    return Object.keys(NOMBRE_TIPO).filter((t) => t !== 'CARTA_INSTRUCCIONES').map((tipo) => ({
+    // The fianza is signed inside the papeleria, so it is not offered on its own.
+    return Object.keys(NOMBRE_TIPO).filter((t) => t !== 'CARTA_INSTRUCCIONES' && t !== 'CONTRATO_FIANZA').map((tipo) => ({
         tipo,
         requerido: requeridos.has(tipo),
         plantilla: publicadas.has(tipo) ? 'PUBLICADA' : tipo in GENERICOS ? 'GENERICA' : 'FALTA'
@@ -680,7 +684,7 @@ export async function crearSobreCredito(input) {
         const mensaje = input.mensaje?.trim() || `Apreciado(a) ${firmante.nombre}, por favor revise y firme los documentos de su crédito.`;
         // 3. One PDF to ZapSign (or simulation without a token)
         const referencia = String(credito.consecutivo || `CR-${input.creditoId}`);
-        const dsResponse = await enviarAZapSign({
+        const dsResponse = await enviarAZapSign(await cuentaZapSign(input.creditoId), {
             nombre: `${tipos.length === 1 ? NOMBRE_TIPO[tipos[0]].replace(/^(el|la) /, '') : 'Documentos del crédito'} ${referencia}`,
             pdf: await unirPdfs(documentosGenerados.map((d) => d.content)),
             referencia,
@@ -1181,10 +1185,13 @@ export async function procesarZapSignWebhook(payload) {
     const token = typeof payload.token === 'string' ? payload.token : '';
     if (!token)
         throw new SecurityError('El evento de ZapSign no trae el token del documento', 400);
-    const actual = await pool.query('select estado from "Creditos"."TBL_DOCUSIGN_ENVELOPES" where envelope_id = $1', [token]);
+    const actual = await pool.query('select estado, id_credito from "Creditos"."TBL_DOCUSIGN_ENVELOPES" where envelope_id = $1', [token]);
     if (!actual.rowCount)
         return { ignorado: 'documento que no es de NOMIA' };
-    const { estado, pdfFirmado } = await consultarZapSign(token);
+    const cuenta = await cuentaZapSign(actual.rows[0].id_credito);
+    if (!cuenta)
+        return { ignorado: 'ZapSign no está configurado para la financiera del crédito' };
+    const { estado, pdfFirmado } = await consultarZapSign(cuenta, token);
     if (estado === actual.rows[0].estado || !canTransition(actual.rows[0].estado, estado))
         return { sinCambios: estado };
     return transicionarEstadoSobre({
@@ -1202,17 +1209,20 @@ export async function procesarZapSignWebhook(payload) {
 export async function sincronizarZapSign(envelopeId) {
     const r = await pool.query('select modo, estado from "Creditos"."TBL_DOCUSIGN_ENVELOPES" where envelope_id = $1', [envelopeId]);
     const s = r.rows[0];
-    if (!s || s.modo !== 'LIVE' || !zapsignActivo() || ['COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED'].includes(s.estado))
+    if (!s || s.modo !== 'LIVE' || ['COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED'].includes(s.estado))
         return;
     await procesarZapSignWebhook({ token: envelopeId, event_type: 'consulta' }).catch(() => undefined);
 }
 /** Manual change from the admin. A real ZapSign document can only be voided here; the rest comes from ZapSign. */
 export async function cambiarEstadoSobre(input) {
-    const r = await pool.query('select modo from "Creditos"."TBL_DOCUSIGN_ENVELOPES" where envelope_id = $1', [input.envelopeId]);
+    const r = await pool.query('select modo, id_credito from "Creditos"."TBL_DOCUSIGN_ENVELOPES" where envelope_id = $1', [input.envelopeId]);
     if (r.rows[0]?.modo === 'LIVE') {
         if (input.nuevoEstado !== 'VOIDED')
             throw new SecurityError('Este envío está en ZapSign: su estado cambia solo cuando el cliente firma o rechaza.', 409);
-        await zapsign('/refuse/', { doc_token: input.envelopeId, rejected_reason: input.motivo || 'Anulado desde NOMIA', notify_signer: true });
+        const cuenta = await cuentaZapSign(r.rows[0].id_credito);
+        if (!cuenta)
+            throw new SecurityError('ZapSign no está configurado para la financiera de este crédito', 409);
+        await zapsign(cuenta, '/refuse/', { doc_token: input.envelopeId, rejected_reason: input.motivo || 'Anulado desde NOMIA', notify_signer: true });
     }
     return transicionarEstadoSobre(input);
 }

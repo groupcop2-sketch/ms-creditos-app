@@ -13,7 +13,7 @@ import {
   listarSobres,
   procesarZapSignWebhook,
   cambiarEstadoSobre,
-  zapsignActivo,
+  cuentaZapSign,
   NOMBRE_TIPO,
   documentosParaFirma,
   vistaPreviaDocumento,
@@ -62,16 +62,17 @@ export async function docusignRoutes(app: FastifyInstance) {
     return { received: true, resultado: await procesarZapSignWebhook(payload) };
   });
 
-  app.get('/config', async () => ({
+  // Account of the default financiera (or the env token): what a credit without its own financiera would use.
+  app.get('/config', async () => { const cuenta = await cuentaZapSign(); return {
     proveedor: 'ZAPSIGN',
-    simulationMode: !zapsignActivo(),
-    sandbox: env.ZAPSIGN_API_URL.includes('sandbox'),
-    authServer: env.ZAPSIGN_API_URL,
-    basePath: env.ZAPSIGN_API_URL,
+    simulationMode: !cuenta,
+    sandbox: Boolean(cuenta?.url.includes('sandbox')),
+    authServer: cuenta?.url ?? null,
+    basePath: cuenta?.url ?? null,
     webhookConfigured: Boolean(env.ZAPSIGN_WEBHOOK_SECRET),
     documentosSoportados: Object.keys(NOMBRE_TIPO),
     estadosMaquina: ['DRAFT', 'SENT', 'DELIVERED', 'COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED']
-  }));
+  }; });
 
   // List all envelopes (with filters)
   app.get(
