@@ -787,6 +787,36 @@ export async function documentosParaFirma(creditoId: number) {
 }
 const GENERICOS = { PAGARE: 1, CONTRATO: 1, AUTORIZACION_DESCUENTO: 1, SEGURO_VIDA: 1 };
 
+type Firmante = { nombre: string; correo: string; identificacion: string };
+/** One document of the envelope: the financiera's published template of that type, or the generic format without one. */
+async function pdfDocumentoSobre(tipo: TipoDocumentoSobre, creditoId: number, credito: Record<string, unknown>, firmante: Firmante) {
+  const plantilla = await pdfDePlantillaPorTipo(tipo, creditoId);
+  if (plantilla) return plantilla.contenido;
+  const genericos: Partial<Record<TipoDocumentoSobre, () => Promise<Buffer>>> = {
+    PAGARE: () => generatePagarePdf(credito, firmante),
+    CONTRATO: () => generateContratoPdf(credito, firmante),
+    AUTORIZACION_DESCUENTO: () => generateAutorizacionDescuentoPdf(credito, firmante),
+    SEGURO_VIDA: () => generateSeguroVidaPdf(credito, firmante)
+  };
+  const generico = genericos[tipo];
+  if (!generico) throw new SecurityError(`No hay una plantilla publicada para ${NOMBRE_TIPO[tipo]}. Publícala en Formatos y plantillas.`, 409);
+  return generico();
+}
+
+/** The PDF the client would receive for one of the credit's documents (by its catalog name or type), without sending or saving it. */
+export async function vistaPreviaDocumento(creditoId: number, documento: string) {
+  const tipo = tipoDeDocumentoCatalogo(documento) ?? (documento in NOMBRE_TIPO ? documento as TipoDocumentoSobre : null);
+  if (!tipo) throw new SecurityError('Este documento no lo genera el sistema: lo carga el cliente o el analista.', 404);
+  const r = await pool.query(
+    `select c.id_credito, c.consecutivo, c.val_monto_solicitado, c.num_plazo, c.val_tasa, c.val_cuota_estimada,
+       c.v_nombre_cliente, c.v_identificacion_cliente, c.v_correo_cliente, c.v_telefono_cliente
+     from "Creditos"."TBL_CREDITOS" c where c.id_credito = $1`, [creditoId]);
+  if (!r.rowCount) throw new SecurityError('Credito no encontrado', 404);
+  const c = r.rows[0];
+  const firmante = { nombre: c.v_nombre_cliente ?? '', correo: c.v_correo_cliente ?? '', identificacion: c.v_identificacion_cliente ?? '' };
+  return { nombre: `${tipo}_${c.consecutivo || creditoId}.pdf`, contenido: await pdfDocumentoSobre(tipo, creditoId, c, firmante) };
+}
+
 // ----------------------------------------------------
 // DATABASE ACCESS & ENVELOPE WORKFLOW
 // ----------------------------------------------------
@@ -824,21 +854,11 @@ export async function crearSobreCredito(input: CrearSobreInput) {
 
     const documentosGenerados: Array<{ tipo: TipoDocumentoSobre; nombre: string; content: Buffer }> = [];
 
-    // Each document comes from the financiera's published template of that type; without one, the generic format.
-    const genericos: Partial<Record<TipoDocumentoSobre, () => Promise<Buffer>>> = {
-      PAGARE: () => generatePagarePdf(credito, firmante),
-      CONTRATO: () => generateContratoPdf(credito, firmante),
-      AUTORIZACION_DESCUENTO: () => generateAutorizacionDescuentoPdf(credito, firmante),
-      SEGURO_VIDA: () => generateSeguroVidaPdf(credito, firmante)
-    };
     for (const tipo of tipos) {
-      const plantilla = await pdfDePlantillaPorTipo(tipo, input.creditoId);
-      const generico = genericos[tipo];
-      if (!plantilla && !generico) throw new SecurityError(`No hay una plantilla publicada para ${NOMBRE_TIPO[tipo]}. Publícala en Formatos y plantillas.`, 409);
       documentosGenerados.push({
         tipo,
         nombre: `${tipo}_${credito.consecutivo || input.creditoId}.pdf`,
-        content: plantilla ? plantilla.contenido : await generico!()
+        content: await pdfDocumentoSobre(tipo, input.creditoId, credito, firmante)
       });
     }
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import '../src/config/env.ts';
 const { pesosEnLetras } = await import('../src/modules/documentos/variables-credito.ts');
 const { corregirContratoMutuo } = await import('../src/modules/documentos/plantillas-legales.ts');
-const { tipoDeDocumentoCatalogo, documentosParaFirma } = await import('../src/modules/firmas/docusign.service.ts');
+const { tipoDeDocumentoCatalogo, documentosParaFirma, vistaPreviaDocumento } = await import('../src/modules/firmas/docusign.service.ts');
 const { pdfDePlantillaPorTipo } = await import('../src/modules/documentos/documentos.service.ts');
 const { pool } = await import('../src/lib/db.ts');
 
@@ -38,5 +38,10 @@ const docs = await documentosParaFirma(credito);
 assert.deepEqual(docs.map((d) => d.tipo).sort(), ['AUTORIZACION_CENTRALES', 'AUTORIZACION_DESCUENTO', 'CONOCIMIENTO_CLIENTE', 'CONTRATO', 'PAGARE', 'SEGURO_VIDA']);
 assert.ok(docs.every((d) => ['PUBLICADA', 'GENERICA', 'FALTA'].includes(d.plantilla)));
 assert.equal(await pdfDePlantillaPorTipo('TIPO_QUE_NO_EXISTE', credito), null);
+// Preview: the catalog name gives the same PDF the envelope would carry; uploaded documents have none.
+const previa = await vistaPreviaDocumento(credito, 'CONTRATO DE MUTUO CON DESCUENTO DIRECTO');
+assert.equal(previa.contenido.subarray(0, 4).toString(), '%PDF');
+assert.match(previa.nombre, /^CONTRATO_/);
+await assert.rejects(vistaPreviaDocumento(credito, 'Cedula de ciudadania'), /no lo genera el sistema/);
 await pool.end();
 console.log('documentos legales: OK');

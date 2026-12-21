@@ -14,6 +14,7 @@ import {
   transicionarEstadoSobre,
   NOMBRE_TIPO,
   documentosParaFirma,
+  vistaPreviaDocumento,
   type DocuSignEstado,
   type TipoDocumentoSobre
 } from './docusign.service.js';
@@ -107,6 +108,18 @@ export async function docusignRoutes(app: FastifyInstance) {
     '/creditos/:creditoId/documentos',
     { preHandler: [app.authenticate, requirePermission('creditos:read')] },
     async (request) => documentosParaFirma(z.object({ creditoId: z.coerce.number().int().positive() }).parse(request.params).creditoId)
+  );
+
+  // Preview of a document exactly as the client would receive it; nothing is sent or saved
+  app.get(
+    '/creditos/:creditoId/vista-previa',
+    { preHandler: [app.authenticate, requirePermission('creditos:read')] },
+    async (request, reply) => {
+      const { creditoId } = z.object({ creditoId: z.coerce.number().int().positive() }).parse(request.params);
+      const { documento } = z.object({ documento: z.string().min(1).max(200) }).parse(request.query);
+      const pdf = await vistaPreviaDocumento(creditoId, documento);
+      return reply.header('Content-Type', 'application/pdf').header('Content-Disposition', `inline; filename="${pdf.nombre}"`).send(pdf.contenido);
+    }
   );
 
   // Create & Send new Envelope for a credit (Pagaré + Contrato)
