@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import '../src/config/env.ts';
 const { pesosEnLetras } = await import('../src/modules/documentos/variables-credito.ts');
-const { corregirContratoMutuo } = await import('../src/modules/documentos/plantillas-legales.ts');
+const { corregirContratoMutuo, CAMPOS_PAPELERIA } = await import('../src/modules/documentos/plantillas-legales.ts');
+for (const c of CAMPOS_PAPELERIA) assert.ok(c.pagina >= 1 && c.pagina <= 4 && c.x > 0 && c.x < 1 && c.y > 0 && c.y < 1 && c.tamanoFuente >= 5, c.etiqueta);
 const { tipoDeDocumentoCatalogo, documentosParaFirma, vistaPreviaDocumento } = await import('../src/modules/firmas/docusign.service.ts');
 const { pdfDePlantillaPorTipo } = await import('../src/modules/documentos/documentos.service.ts');
 const { pool } = await import('../src/lib/db.ts');
@@ -23,8 +24,8 @@ for (const [n, texto] of letras) assert.equal(pesosEnLetras(n), texto, String(n)
 const catalogo: Array<[string, string | null]> = [
   ['Pagare', 'PAGARE'], ['CONTRATO DE MUTUO CON DESCUENTO DIRECTO', 'CONTRATO'], ['Autorizacion descuento nomina', 'AUTORIZACION_DESCUENTO'],
   ['AUTORIZACION DE DESCUENTO POR NOMINA', 'AUTORIZACION_DESCUENTO'], ['SEGURO DE VIDA DEUDORES', 'SEGURO_VIDA'],
-  ['AUTORIZACION DE CONSULTA EN CENTRALES DE INFORMACION', 'AUTORIZACION_CENTRALES'], ['CONOCIMIENTO DEL CLIENTE - CONDICIONES DEL CREDITO', 'CONOCIMIENTO_CLIENTE'],
-  ['Cedula de ciudadania', null], ['Contrato de fianza', null]
+  ['AUTORIZACION DE CONSULTA EN CENTRALES DE INFORMACION', 'AUTORIZACION_CENTRALES'], ['CONOCIMIENTO DEL CLIENTE - CONDICIONES DEL CREDITO', 'CONOCIMIENTO_CLIENTE'], ['Contrato de fianza', 'CONTRATO_FIANZA'], ['Papelería Coophumana (afiliación, fianza y pagaré)', 'PAPELERIA'],
+  ['Cedula de ciudadania', null]
 ];
 for (const [nombre, tipo] of catalogo) assert.equal(tipoDeDocumentoCatalogo(nombre), tipo, nombre);
 
@@ -35,7 +36,7 @@ assert.match(contrato, /Es la empresa \{\{originadora\.razon_social\}\}.*tributa
 // Against the database (read only): every type is listed once, and a type without a published template gives no PDF.
 const credito = (await pool.query(`select id_credito from "Creditos"."TBL_CREDITOS" order by id_credito desc limit 1`)).rows[0].id_credito;
 const docs = await documentosParaFirma(credito);
-assert.deepEqual(docs.map((d) => d.tipo).sort(), ['AUTORIZACION_CENTRALES', 'AUTORIZACION_DESCUENTO', 'CONOCIMIENTO_CLIENTE', 'CONTRATO', 'PAGARE', 'SEGURO_VIDA']);
+assert.deepEqual(docs.map((d) => d.tipo).sort(), ['AUTORIZACION_CENTRALES', 'AUTORIZACION_DESCUENTO', 'CONOCIMIENTO_CLIENTE', 'CONTRATO', 'CONTRATO_FIANZA', 'PAGARE', 'PAPELERIA', 'SEGURO_VIDA']);
 assert.ok(docs.every((d) => ['PUBLICADA', 'GENERICA', 'FALTA'].includes(d.plantilla)));
 assert.equal(await pdfDePlantillaPorTipo('TIPO_QUE_NO_EXISTE', credito), null);
 // Preview: the catalog name gives the same PDF the envelope would carry; uploaded documents have none.

@@ -21,7 +21,12 @@ export const documentVariables = [
     { key: 'credito.fecha_vencimiento', label: 'Fecha de la última cuota' },
     { key: 'credito.fianza', label: 'Fianza (nombre)' },
     { key: 'credito.fianza_porcentaje', label: 'Fianza (porcentaje)' },
+    { key: 'credito.fianza_porcentaje_numero', label: 'Fianza (porcentaje, sin el signo %)' },
     { key: 'cliente.nombre_completo', label: 'Nombre del cliente' },
+    { key: 'cliente.nombres', label: 'Nombres del cliente' },
+    { key: 'cliente.primer_apellido', label: 'Primer apellido del cliente' },
+    { key: 'cliente.segundo_apellido', label: 'Segundo apellido del cliente' },
+    { key: 'cliente.salario', label: 'Salario del cliente (sin el signo $)' },
     { key: 'cliente.identificacion', label: 'Identificación del cliente' },
     { key: 'cliente.correo', label: 'Correo del cliente' },
     { key: 'cliente.telefono', label: 'Teléfono del cliente' },
@@ -32,6 +37,8 @@ export const documentVariables = [
     { key: 'cliente.banco', label: 'Banco del cliente' },
     { key: 'cliente.tipo_cuenta', label: 'Tipo de cuenta' },
     { key: 'cliente.numero_cuenta', label: 'Número de cuenta' },
+    { key: 'cliente.cuenta_ahorros', label: 'Casilla: cuenta de ahorros' },
+    { key: 'cliente.cuenta_corriente', label: 'Casilla: cuenta corriente' },
     { key: 'empresa.razon_social', label: 'Empresa o pagaduría' },
     { key: 'empresa.nit', label: 'NIT de la empresa' },
     { key: 'empresa.direccion', label: 'Dirección de la empresa' },
@@ -41,7 +48,9 @@ export const documentVariables = [
     { key: 'fecha.hoy', label: 'Fecha de generación' },
     { key: 'fecha.dia', label: 'Día de generación' },
     { key: 'fecha.mes', label: 'Mes de generación (nombre)' },
-    { key: 'fecha.anio', label: 'Año de generación' }
+    { key: 'fecha.anio', label: 'Año de generación' },
+    { key: 'fecha.mes_numero', label: 'Mes de generación (número)' },
+    { key: 'fijo.x', label: 'Marca X fija (casillas que siempre van marcadas)' }
 ];
 const UNIDADES = ['', 'uno', 'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve', 'diez', 'once', 'doce', 'trece',
     'catorce', 'quince', 'dieciséis', 'diecisiete', 'dieciocho', 'diecinueve', 'veinte', 'veintiuno', 'veintidós', 'veintitrés',
@@ -93,7 +102,9 @@ export async function variablesCredito(creditoId, hoy = new Date()) {
          c.v_nombre_cliente, c.v_identificacion_cliente, c.v_correo_cliente, c.v_telefono_cliente,
          c.fianza_nombre, c.fianza_porcentaje, p.nombre as producto, l.v_razon_social as libranzera,
          e.v_razon_social as empresa, e.v_nit as empresa_nit, e.v_domicilio as empresa_direccion, e.v_representante_legal as empresa_representante,
-         cl.v_direccion as cliente_direccion, ci.v_nom_ciudad as cliente_ciudad,
+         cl.v_direccion as cliente_direccion, coalesce(emp.val_salario, cp.val_salario) as cliente_salario,
+         coalesce(nullif(trim(concat_ws(' ', emp.v_primer_nombre, emp.v_segundo_nombre)), ''), nullif(trim(concat_ws(' ', cp.v_primer_nombre, cp.v_segundo_nombre)), ''), nullif(trim(concat_ws(' ', cl.v_primer_nombre, cl.v_seg_nombre)), '')) as cliente_nombres,
+         coalesce(emp.v_primer_apellido, cp.v_primer_apellido, cl.v_primer_apell) as cliente_apellido1, coalesce(emp.v_segundo_apellido, cp.v_segundo_apellido, cl.v_seg_apell) as cliente_apellido2, ci.v_nom_ciudad as cliente_ciudad,
          coalesce(emp.v_cargo, cp.v_cargo) as cliente_cargo, tc.des_tipo_contrato as cliente_tipo_contrato,
          b.des_banco as cliente_banco, tcu.des_tipo_cuenta as cliente_tipo_cuenta, emp.v_cuenta_nomina as cliente_cuenta,
          (select to_char(min(fecha_vencimiento), 'DD/MM/YYYY') from "Creditos"."TBL_CREDITO_CUOTAS" q where q.id_credito = c.id_credito) as primera_cuota,
@@ -102,9 +113,9 @@ export async function variablesCredito(creditoId, hoy = new Date()) {
        left join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
        left join "Creditos"."TBL_LIBRANZERAS" l on l.id_libranzera = c.id_libranzera
        left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
-       left join lateral (select v_direccion, id_ciudad from "Creditos"."TBL_CLIENTES" where v_identificacion = c.v_identificacion_cliente order by id_cliente desc limit 1) cl on true
+       left join lateral (select v_direccion, id_ciudad, v_primer_nombre, v_seg_nombre, v_primer_apell, v_seg_apell from "Creditos"."TBL_CLIENTES" where v_identificacion = c.v_identificacion_cliente order by id_cliente desc limit 1) cl on true
        left join "Creditos"."TBL_CIUDADES" ci on ci.id_ciudad = cl.id_ciudad
-       left join lateral (select v_cargo, id_tipo_contrato from "Creditos"."TBL_CLIENTES_PORTAL" where v_identificacion = c.v_identificacion_cliente limit 1) cp on true
+       left join lateral (select v_cargo, id_tipo_contrato, val_salario, v_primer_nombre, v_segundo_nombre, v_primer_apellido, v_segundo_apellido from "Creditos"."TBL_CLIENTES_PORTAL" where v_identificacion = c.v_identificacion_cliente limit 1) cp on true
        left join lateral (select * from "Creditos"."TBL_EMPLEADOS_EMPRESA" x
          where x.id_empleado_empresa = c.id_empleado_empresa or (c.id_empleado_empresa is null and x.v_identificacion = c.v_identificacion_cliente and x.id_empresa = c.id_empresa)
          limit 1) emp on true
@@ -139,10 +150,15 @@ export async function variablesCredito(creditoId, hoy = new Date()) {
         'credito.fecha_vencimiento': texto(c.ultima_cuota),
         'credito.fianza': texto(c.fianza_nombre),
         'credito.fianza_porcentaje': conValor(c.fianza_porcentaje, (v) => `${Number(v).toLocaleString('es-CO', { maximumFractionDigits: 4 })}%`),
+        'credito.fianza_porcentaje_numero': conValor(c.fianza_porcentaje, (v) => Number(v).toLocaleString('es-CO', { maximumFractionDigits: 4 })),
         'cliente.nombre_completo': texto(c.v_nombre_cliente),
         'cliente.identificacion': texto(c.v_identificacion_cliente),
         'cliente.correo': texto(c.v_correo_cliente),
         'cliente.telefono': texto(c.v_telefono_cliente),
+        'cliente.nombres': texto(c.cliente_nombres),
+        'cliente.primer_apellido': texto(c.cliente_apellido1),
+        'cliente.segundo_apellido': texto(c.cliente_apellido2),
+        'cliente.salario': conValor(c.cliente_salario, (v) => Number(v).toLocaleString('es-CO', { maximumFractionDigits: 0 })),
         'cliente.direccion': texto(c.cliente_direccion),
         'cliente.ciudad': texto(c.cliente_ciudad),
         'cliente.cargo': texto(c.cliente_cargo),
@@ -150,6 +166,8 @@ export async function variablesCredito(creditoId, hoy = new Date()) {
         'cliente.banco': texto(c.cliente_banco),
         'cliente.tipo_cuenta': texto(c.cliente_tipo_cuenta),
         'cliente.numero_cuenta': texto(c.cliente_cuenta),
+        'cliente.cuenta_ahorros': /ahorro/i.test(texto(c.cliente_tipo_cuenta)) ? 'SI' : '',
+        'cliente.cuenta_corriente': /corriente/i.test(texto(c.cliente_tipo_cuenta)) ? 'SI' : '',
         'empresa.razon_social': texto(c.empresa),
         'empresa.nit': texto(c.empresa_nit),
         'empresa.direccion': texto(c.empresa_direccion),
@@ -159,6 +177,8 @@ export async function variablesCredito(creditoId, hoy = new Date()) {
         'fecha.hoy': `${dia}/${mes}/${anio}`,
         'fecha.dia': dia,
         'fecha.mes': MESES[Number(mes) - 1],
-        'fecha.anio': anio
+        'fecha.anio': anio,
+        'fecha.mes_numero': mes,
+        'fijo.x': 'X'
     };
 }

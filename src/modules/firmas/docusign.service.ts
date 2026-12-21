@@ -15,7 +15,9 @@ export const NOMBRE_TIPO = {
   AUTORIZACION_DESCUENTO: 'la autorización de descuento',
   SEGURO_VIDA: 'el seguro de vida',
   CONOCIMIENTO_CLIENTE: 'el conocimiento del cliente y condiciones del crédito',
-  AUTORIZACION_CENTRALES: 'la autorización de consulta en centrales'
+  AUTORIZACION_CENTRALES: 'la autorización de consulta en centrales',
+  CONTRATO_FIANZA: 'el contrato de fianza',
+  PAPELERIA: 'la papelería de la cooperativa (afiliación, fianza y pagaré)'
 } as const;
 export type TipoDocumentoSobre = keyof typeof NOMBRE_TIPO;
 
@@ -758,8 +760,10 @@ export const docusignClient = new DocuSignClient();
 // shortcut: matched by keywords in the document name; add a type column to the catalog if names drift.
 export function tipoDeDocumentoCatalogo(nombre: string): TipoDocumentoSobre | null {
   const n = nombre.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (n.includes('papeleria')) return 'PAPELERIA';
   if (n.includes('pagare')) return 'PAGARE';
   if (n.includes('mutuo')) return 'CONTRATO';
+  if (n.includes('fianza')) return 'CONTRATO_FIANZA';
   if (n.includes('centrales')) return 'AUTORIZACION_CENTRALES';
   if (n.includes('conocimiento')) return 'CONOCIMIENTO_CLIENTE';
   if (n.includes('descuento')) return 'AUTORIZACION_DESCUENTO';

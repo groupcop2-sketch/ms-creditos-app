@@ -140,12 +140,17 @@ export async function replacePdfFields(templateId, fields) {
     }
 }
 export async function generateFromPdfBase(templateId, creditoId) {
-    const [base, fields, template, variables] = await Promise.all([
-        getPdfBase(templateId),
-        listPdfFields(templateId),
-        getPublishedOrLatestVersion(templateId),
-        variablesCredito(creditoId)
-    ]);
+    const [{ bytes, variables }, template] = await Promise.all([rellenarPdfBase(templateId, creditoId), getPublishedOrLatestVersion(templateId)]);
+    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+    const fileName = `${template.codigo}-${variables['credito.consecutivo']}.pdf`;
+    const created = await pool.query(`insert into "Creditos"."TBL_DOCUMENTOS_GENERADOS"
+      (id_credito, id_version_plantilla, nombre_archivo, contenido_pdf, variables_usadas, hash_documento)
+     values ($1,$2,$3,$4,$5::jsonb,$6) returning id_documento_generado as id`, [creditoId, template.idVersion, fileName, Buffer.from(bytes), JSON.stringify(variables), hash]);
+    return { id: created.rows[0].id, fileName, hash };
+}
+/** The institutional PDF with one credit's data drawn on its fields. */
+async function rellenarPdfBase(templateId, creditoId) {
+    const [base, fields, variables] = await Promise.all([getPdfBase(templateId), listPdfFields(templateId), variablesCredito(creditoId)]);
     const pdf = await PDFDocument.load(base.contenido_pdf);
     const font = await pdf.embedFont(StandardFonts.Helvetica);
     for (const field of fields) {
@@ -162,13 +167,7 @@ export async function generateFromPdfBase(templateId, creditoId) {
             color: rgb(0.05, 0.12, 0.2)
         });
     }
-    const bytes = await pdf.save();
-    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
-    const fileName = `${template.codigo}-${variables['credito.consecutivo']}.pdf`;
-    const created = await pool.query(`insert into "Creditos"."TBL_DOCUMENTOS_GENERADOS"
-      (id_credito, id_version_plantilla, nombre_archivo, contenido_pdf, variables_usadas, hash_documento)
-     values ($1,$2,$3,$4,$5::jsonb,$6) returning id_documento_generado as id`, [creditoId, template.idVersion, fileName, Buffer.from(bytes), JSON.stringify(variables), hash]);
-    return { id: created.rows[0].id, fileName, hash };
+    return { bytes: await pdf.save(), variables };
 }
 function extractVariables(content) {
     return [...new Set([...content.matchAll(/\{\{\s*([\w.]+)\s*\}\}/g)].map((match) => match[1]))];
@@ -183,12 +182,14 @@ async function marcaDocumento() {
 }
 /** PDF of the published template of one document type (PAGARE, CONTRATO...) for a credit, or null when there is none. */
 export async function pdfDePlantillaPorTipo(tipo, creditoId) {
-    const r = await pool.query(`select id_plantilla_documento as id from "Creditos"."TBL_PLANTILLAS_DOCUMENTO"
-     where upper(tipo_documento) = upper($1) and estado = 'PUBLICADA' and coalesce(modo_plantilla, 'TEXTO') <> 'PDF_BASE'
+    const r = await pool.query(`select id_plantilla_documento as id, modo_plantilla as modo from "Creditos"."TBL_PLANTILLAS_DOCUMENTO"
+     where upper(tipo_documento) = upper($1) and estado = 'PUBLICADA'
      order by orden nulls last, id_plantilla_documento desc limit 1`, [tipo]);
     if (!r.rowCount)
         return null;
     const template = await getPublishedOrLatestVersion(r.rows[0].id);
+    if (r.rows[0].modo === 'PDF_BASE')
+        return { nombre: template.nombre, contenido: Buffer.from((await rellenarPdfBase(r.rows[0].id, creditoId)).bytes) };
     return { nombre: template.nombre, contenido: await plantillaPdf(template.nombre, template.contenido, creditoId) };
 }
 /** A template's content filled with one credit's data, as a branded PDF. */
