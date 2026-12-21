@@ -496,7 +496,7 @@ export async function cuentaZapSign(creditoId) {
         const sandbox = i.urlBase ? i.urlBase.includes('sandbox') : i.ambiente?.toUpperCase() === 'SANDBOX';
         return { token: (i.apiKey || i.clientId).trim(), url: sandbox ? ZAPSIGN_URL.SANDBOX : ZAPSIGN_URL.PRODUCCION };
     }
-    return env.ZAPSIGN_API_TOKEN ? { token: env.ZAPSIGN_API_TOKEN, url: env.ZAPSIGN_API_URL } : null;
+    return env.ZAPSIGN_API_TOKEN ? { token: env.ZAPSIGN_API_TOKEN.trim(), url: env.ZAPSIGN_API_URL.includes('sandbox') ? ZAPSIGN_URL.SANDBOX : ZAPSIGN_URL.PRODUCCION } : null;
 }
 async function zapsign(cuenta, ruta, cuerpo) {
     const res = await fetch(`${cuenta.url.replace(/\/$/, '')}${ruta}`, {
