@@ -6,6 +6,18 @@ import { env } from '../../config/env.js';
 import { sendMail } from '../../lib/mailer.js';
 import { SecurityError } from '../security/security.service.js';
 import { baseEnlacesPortal } from '../plataforma/plataforma.service.js';
+import { pdfDePlantillaPorTipo } from '../documentos/documentos.service.js';
+
+export const NOMBRE_TIPO = {
+  CONTRATO: 'el contrato de mutuo',
+  PAGARE: 'el pagaré y carta de instrucciones',
+  CARTA_INSTRUCCIONES: 'la carta de instrucciones',
+  AUTORIZACION_DESCUENTO: 'la autorización de descuento',
+  SEGURO_VIDA: 'el seguro de vida',
+  CONOCIMIENTO_CLIENTE: 'el conocimiento del cliente y condiciones del crédito',
+  AUTORIZACION_CENTRALES: 'la autorización de consulta en centrales'
+} as const;
+export type TipoDocumentoSobre = keyof typeof NOMBRE_TIPO;
 
 export type DocuSignEstado =
   | 'DRAFT'
@@ -30,7 +42,7 @@ export interface CrearSobreInput {
   firmanteIdentificacion?: string | null;
   asunto?: string | null;
   mensaje?: string | null;
-  documentosTipos?: Array<'PAGARE' | 'CONTRATO' | 'CARTA_INSTRUCCIONES' | 'AUTORIZACION_DESCUENTO' | 'SEGURO_VIDA'>;
+  documentosTipos?: TipoDocumentoSobre[];
   usuarioId?: number | null;
 }
 
@@ -742,6 +754,39 @@ export class DocuSignClient {
 
 export const docusignClient = new DocuSignClient();
 
+// The product's catalog documents are free text: recognize the signable ones by name.
+// shortcut: matched by keywords in the document name; add a type column to the catalog if names drift.
+export function tipoDeDocumentoCatalogo(nombre: string): TipoDocumentoSobre | null {
+  const n = nombre.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (n.includes('pagare')) return 'PAGARE';
+  if (n.includes('mutuo')) return 'CONTRATO';
+  if (n.includes('centrales')) return 'AUTORIZACION_CENTRALES';
+  if (n.includes('conocimiento')) return 'CONOCIMIENTO_CLIENTE';
+  if (n.includes('descuento')) return 'AUTORIZACION_DESCUENTO';
+  if (n.includes('seguro de vida')) return 'SEGURO_VIDA';
+  return null;
+}
+
+/** Documents that can go to the client for signature, marking the ones the credit's product requires and those without a published template. */
+export async function documentosParaFirma(creditoId: number) {
+  const [producto, plantillas] = await Promise.all([
+    pool.query<{ nombre: string }>(
+      `select d.des_documento as nombre from "Creditos"."TBL_CREDITOS" c
+       join "Creditos"."TBL_PRODUCTO_CREDITO_DOCUMENTOS" pd on pd.id_producto_credito = c.id_producto_credito
+       join "Creditos"."TBL_DOCUMENTOS_CREDITO" d on d.id_documento_credito = pd.id_documento_credito
+       where c.id_credito = $1 and coalesce(d.activo, true)`, [creditoId]),
+    pool.query<{ tipo: string }>(`select distinct upper(tipo_documento) as tipo from "Creditos"."TBL_PLANTILLAS_DOCUMENTO" where estado = 'PUBLICADA'`)
+  ]);
+  const requeridos = new Set(producto.rows.map((r) => tipoDeDocumentoCatalogo(r.nombre)).filter(Boolean));
+  const publicadas = new Set(plantillas.rows.map((r) => r.tipo));
+  return (Object.keys(NOMBRE_TIPO) as TipoDocumentoSobre[]).filter((t) => t !== 'CARTA_INSTRUCCIONES').map((tipo) => ({
+    tipo,
+    requerido: requeridos.has(tipo),
+    plantilla: publicadas.has(tipo) ? 'PUBLICADA' as const : tipo in GENERICOS ? 'GENERICA' as const : 'FALTA' as const
+  }));
+}
+const GENERICOS = { PAGARE: 1, CONTRATO: 1, AUTORIZACION_DESCUENTO: 1, SEGURO_VIDA: 1 };
+
 // ----------------------------------------------------
 // DATABASE ACCESS & ENVELOPE WORKFLOW
 // ----------------------------------------------------
@@ -777,38 +822,24 @@ export async function crearSobreCredito(input: CrearSobreInput) {
       ? input.documentosTipos
       : (['CONTRATO', 'AUTORIZACION_DESCUENTO', 'PAGARE', 'SEGURO_VIDA'] as const);
 
-    const documentosGenerados: Array<{ tipo: 'PAGARE' | 'CONTRATO' | 'CARTA_INSTRUCCIONES' | 'AUTORIZACION_DESCUENTO' | 'SEGURO_VIDA'; nombre: string; content: Buffer }> = [];
+    const documentosGenerados: Array<{ tipo: TipoDocumentoSobre; nombre: string; content: Buffer }> = [];
 
+    // Each document comes from the financiera's published template of that type; without one, the generic format.
+    const genericos: Partial<Record<TipoDocumentoSobre, () => Promise<Buffer>>> = {
+      PAGARE: () => generatePagarePdf(credito, firmante),
+      CONTRATO: () => generateContratoPdf(credito, firmante),
+      AUTORIZACION_DESCUENTO: () => generateAutorizacionDescuentoPdf(credito, firmante),
+      SEGURO_VIDA: () => generateSeguroVidaPdf(credito, firmante)
+    };
     for (const tipo of tipos) {
-      if (tipo === 'PAGARE') {
-        const buff = await generatePagarePdf(credito, firmante);
-        documentosGenerados.push({
-          tipo: 'PAGARE',
-          nombre: `PAGARE_PG_${credito.consecutivo || input.creditoId}.pdf`,
-          content: buff
-        });
-      } else if (tipo === 'CONTRATO') {
-        const buff = await generateContratoPdf(credito, firmante);
-        documentosGenerados.push({
-          tipo: 'CONTRATO',
-          nombre: `CONTRATO_MUTUO_CT_${credito.consecutivo || input.creditoId}.pdf`,
-          content: buff
-        });
-      } else if (tipo === 'AUTORIZACION_DESCUENTO') {
-        const buff = await generateAutorizacionDescuentoPdf(credito, firmante);
-        documentosGenerados.push({
-          tipo: 'AUTORIZACION_DESCUENTO',
-          nombre: `AUTORIZACION_DESCUENTO_NOMINA_${credito.consecutivo || input.creditoId}.pdf`,
-          content: buff
-        });
-      } else if (tipo === 'SEGURO_VIDA') {
-        const buff = await generateSeguroVidaPdf(credito, firmante);
-        documentosGenerados.push({
-          tipo: 'SEGURO_VIDA',
-          nombre: `SEGURO_VIDA_DEUDORES_${credito.consecutivo || input.creditoId}.pdf`,
-          content: buff
-        });
-      }
+      const plantilla = await pdfDePlantillaPorTipo(tipo, input.creditoId);
+      const generico = genericos[tipo];
+      if (!plantilla && !generico) throw new SecurityError(`No hay una plantilla publicada para ${NOMBRE_TIPO[tipo]}. Publícala en Formatos y plantillas.`, 409);
+      documentosGenerados.push({
+        tipo,
+        nombre: `${tipo}_${credito.consecutivo || input.creditoId}.pdf`,
+        content: plantilla ? plantilla.contenido : await generico!()
+      });
     }
 
     const asunto = input.asunto?.trim() || `Firma digital de documentos de crédito - ${credito.consecutivo || `CR-${input.creditoId}`}`;

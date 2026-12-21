@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { assertAprobacionEmpresa } from '../creditos/visacion.js';
 import { requirePermisoEtapa } from '../creditos/permisos-etapa.js';
-import { crearSobreCredito, getCombinedSignedPdf, getDocumentoPdf, getSobreDetalle, listarSobres, procesarDocuSignWebhook, transicionarEstadoSobre } from './docusign.service.js';
+import { crearSobreCredito, getCombinedSignedPdf, getDocumentoPdf, getSobreDetalle, listarSobres, procesarDocuSignWebhook, transicionarEstadoSobre, NOMBRE_TIPO, documentosParaFirma } from './docusign.service.js';
 function requirePermission(permission) {
     return async (request, reply) => {
         const user = request.user;
@@ -19,7 +19,7 @@ const crearSobreSchema = z.object({
     firmanteIdentificacion: z.string().trim().nullable().optional(),
     asunto: z.string().trim().optional(),
     mensaje: z.string().trim().optional(),
-    documentosTipos: z.array(z.enum(['PAGARE', 'CONTRATO', 'CARTA_INSTRUCCIONES', 'AUTORIZACION_DESCUENTO', 'SEGURO_VIDA'])).optional()
+    documentosTipos: z.array(z.enum(Object.keys(NOMBRE_TIPO))).optional()
 });
 const transitionSchema = z.object({
     nuevoEstado: z.enum(['DRAFT', 'SENT', 'DELIVERED', 'COMPLETED', 'DECLINED', 'VOIDED', 'EXPIRED']),
@@ -69,6 +69,8 @@ export async function docusignRoutes(app) {
         const params = z.object({ envelopeId: z.string() }).parse(request.params);
         return getSobreDetalle(params.envelopeId);
     });
+    // Which documents the credit can send to signature, and which its product requires
+    app.get('/creditos/:creditoId/documentos', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => documentosParaFirma(z.object({ creditoId: z.coerce.number().int().positive() }).parse(request.params).creditoId));
     // Create & Send new Envelope for a credit (Pagaré + Contrato)
     app.post('/envelopes', { preHandler: [app.authenticate, requirePermission('creditos:create'), requirePermisoEtapa('creditos:etapa-visacion')] }, async (request) => {
         const body = crearSobreSchema.parse(request.body);

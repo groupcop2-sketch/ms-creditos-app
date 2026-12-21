@@ -12,7 +12,10 @@ import {
   listarSobres,
   procesarDocuSignWebhook,
   transicionarEstadoSobre,
-  type DocuSignEstado
+  NOMBRE_TIPO,
+  documentosParaFirma,
+  type DocuSignEstado,
+  type TipoDocumentoSobre
 } from './docusign.service.js';
 
 function requirePermission(permission: string) {
@@ -32,7 +35,7 @@ const crearSobreSchema = z.object({
   firmanteIdentificacion: z.string().trim().nullable().optional(),
   asunto: z.string().trim().optional(),
   mensaje: z.string().trim().optional(),
-  documentosTipos: z.array(z.enum(['PAGARE', 'CONTRATO', 'CARTA_INSTRUCCIONES', 'AUTORIZACION_DESCUENTO', 'SEGURO_VIDA'])).optional()
+  documentosTipos: z.array(z.enum(Object.keys(NOMBRE_TIPO) as [TipoDocumentoSobre, ...TipoDocumentoSobre[]])).optional()
 });
 
 const transitionSchema = z.object({
@@ -97,6 +100,13 @@ export async function docusignRoutes(app: FastifyInstance) {
       const params = z.object({ envelopeId: z.string() }).parse(request.params);
       return getSobreDetalle(params.envelopeId);
     }
+  );
+
+  // Which documents the credit can send to signature, and which its product requires
+  app.get(
+    '/creditos/:creditoId/documentos',
+    { preHandler: [app.authenticate, requirePermission('creditos:read')] },
+    async (request) => documentosParaFirma(z.object({ creditoId: z.coerce.number().int().positive() }).parse(request.params).creditoId)
   );
 
   // Create & Send new Envelope for a credit (Pagaré + Contrato)

@@ -2,22 +2,9 @@ import crypto from 'node:crypto';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
-export const documentVariables = [
-    { key: 'credito.consecutivo', label: 'Consecutivo del credito' },
-    { key: 'credito.monto', label: 'Monto solicitado' },
-    { key: 'credito.monto_letras', label: 'Monto en letras' },
-    { key: 'credito.plazo', label: 'Plazo en meses' },
-    { key: 'credito.tasa', label: 'Tasa del credito' },
-    { key: 'credito.cuota', label: 'Cuota estimada' },
-    { key: 'credito.fecha', label: 'Fecha de radicacion' },
-    { key: 'cliente.nombre_completo', label: 'Nombre del cliente' },
-    { key: 'cliente.identificacion', label: 'Identificacion del cliente' },
-    { key: 'cliente.correo', label: 'Correo del cliente' },
-    { key: 'cliente.telefono', label: 'Telefono del cliente' },
-    { key: 'empresa.razon_social', label: 'Empresa o pagaduria' },
-    { key: 'libranzera.razon_social', label: 'Libranzera' },
-    { key: 'producto.nombre', label: 'Producto de credito' }
-];
+import { getConfigPlataforma, getLogo } from '../plataforma/plataforma.service.js';
+import { documentVariables, variablesCredito } from './variables-credito.js';
+export { documentVariables };
 export async function listTemplates() {
     const result = await pool.query(`
     select p.id_plantilla_documento as id, p.codigo, p.nombre, p.descripcion,
@@ -81,43 +68,13 @@ export async function createTemplateVersion(id, contenido, publish) {
     return { idVersion: result.rows[0].id_version_plantilla };
 }
 export async function generateDocument(templateId, creditoId) {
-    const [template, dataResult] = await Promise.all([
-        getPublishedOrLatestVersion(templateId),
-        pool.query(`select c.consecutivo, c.val_monto_solicitado, c.num_plazo, c.val_tasa, c.val_cuota_estimada,
-        c.fec_radicacion, c.v_nombre_cliente, c.v_identificacion_cliente, c.v_correo_cliente,
-        c.v_telefono_cliente, e.v_razon_social as empresa, l.v_razon_social as libranzera,
-        p.nombre as producto
-       from "Creditos"."TBL_CREDITOS" c
-       inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
-       left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
-       left join "Creditos"."TBL_LIBRANZERAS" l on l.id_libranzera = c.id_libranzera
-       where c.id_credito = $1`, [creditoId])
-    ]);
-    if (!dataResult.rowCount)
-        throw new SecurityError('Credito no encontrado', 404);
-    const row = dataResult.rows[0];
-    const variables = {
-        'credito.consecutivo': String(row.consecutivo ?? ''),
-        'credito.monto': money(row.val_monto_solicitado),
-        'credito.monto_letras': `${money(row.val_monto_solicitado)} PESOS COLOMBIANOS`,
-        'credito.plazo': String(row.num_plazo ?? ''),
-        'credito.tasa': row.val_tasa ? `${row.val_tasa}%` : 'No aplica',
-        'credito.cuota': money(row.val_cuota_estimada),
-        'credito.fecha': new Date(String(row.fec_radicacion ?? '')).toLocaleDateString('es-CO'),
-        'cliente.nombre_completo': String(row.v_nombre_cliente ?? ''),
-        'cliente.identificacion': String(row.v_identificacion_cliente ?? ''),
-        'cliente.correo': String(row.v_correo_cliente ?? ''),
-        'cliente.telefono': String(row.v_telefono_cliente ?? ''),
-        'empresa.razon_social': String(row.empresa ?? ''),
-        'libranzera.razon_social': String(row.libranzera ?? ''),
-        'producto.nombre': String(row.producto ?? '')
-    };
+    const [template, variables, marca] = await Promise.all([getPublishedOrLatestVersion(templateId), variablesCredito(creditoId), marcaDocumento()]);
     const rendered = renderTemplate(template.contenido, variables);
     const pdf = /<[a-z][\s\S]*>/i.test(rendered)
-        ? await createRichPdf(template.nombre, rendered)
+        ? await createRichPdf(template.nombre, rendered, { ...marca, referencia: variables['credito.consecutivo'] })
         : await createTextPdf(template.nombre, rendered);
     const hash = crypto.createHash('sha256').update(pdf).digest('hex');
-    const fileName = `${template.codigo}-${String(row.consecutivo ?? '')}.pdf`;
+    const fileName = `${template.codigo}-${variables['credito.consecutivo']}.pdf`;
     const created = await pool.query(`insert into "Creditos"."TBL_DOCUMENTOS_GENERADOS"
       (id_credito, id_version_plantilla, nombre_archivo, contenido_pdf, variables_usadas, hash_documento)
      values ($1, $2, $3, $4, $5::jsonb, $6) returning id_documento_generado as id`, [creditoId, template.idVersion, fileName, Buffer.from(pdf), JSON.stringify(variables), hash]);
@@ -183,39 +140,12 @@ export async function replacePdfFields(templateId, fields) {
     }
 }
 export async function generateFromPdfBase(templateId, creditoId) {
-    const [base, fields, template, dataResult] = await Promise.all([
+    const [base, fields, template, variables] = await Promise.all([
         getPdfBase(templateId),
         listPdfFields(templateId),
         getPublishedOrLatestVersion(templateId),
-        pool.query(`select c.consecutivo, c.val_monto_solicitado, c.num_plazo, c.val_tasa, c.val_cuota_estimada,
-        c.fec_radicacion, c.v_nombre_cliente, c.v_identificacion_cliente, c.v_correo_cliente,
-        c.v_telefono_cliente, e.v_razon_social as empresa, l.v_razon_social as libranzera,
-        p.nombre as producto
-       from "Creditos"."TBL_CREDITOS" c
-       inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
-       left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
-       left join "Creditos"."TBL_LIBRANZERAS" l on l.id_libranzera = c.id_libranzera
-       where c.id_credito = $1`, [creditoId])
+        variablesCredito(creditoId)
     ]);
-    if (!dataResult.rowCount)
-        throw new SecurityError('Credito no encontrado', 404);
-    const row = dataResult.rows[0];
-    const variables = {
-        'credito.consecutivo': String(row.consecutivo ?? ''),
-        'credito.monto': money(row.val_monto_solicitado),
-        'credito.monto_letras': `${money(row.val_monto_solicitado)} PESOS COLOMBIANOS`,
-        'credito.plazo': String(row.num_plazo ?? ''),
-        'credito.tasa': row.val_tasa ? `${row.val_tasa}%` : '',
-        'credito.cuota': money(row.val_cuota_estimada),
-        'credito.fecha': new Date(String(row.fec_radicacion ?? '')).toLocaleDateString('es-CO'),
-        'cliente.nombre_completo': String(row.v_nombre_cliente ?? ''),
-        'cliente.identificacion': String(row.v_identificacion_cliente ?? ''),
-        'cliente.correo': String(row.v_correo_cliente ?? ''),
-        'cliente.telefono': String(row.v_telefono_cliente ?? ''),
-        'empresa.razon_social': String(row.empresa ?? ''),
-        'libranzera.razon_social': String(row.libranzera ?? ''),
-        'producto.nombre': String(row.producto ?? '')
-    };
     const pdf = await PDFDocument.load(base.contenido_pdf);
     const font = await pdf.embedFont(StandardFonts.Helvetica);
     for (const field of fields) {
@@ -234,7 +164,7 @@ export async function generateFromPdfBase(templateId, creditoId) {
     }
     const bytes = await pdf.save();
     const hash = crypto.createHash('sha256').update(bytes).digest('hex');
-    const fileName = `${template.codigo}-${String(row.consecutivo ?? '')}.pdf`;
+    const fileName = `${template.codigo}-${variables['credito.consecutivo']}.pdf`;
     const created = await pool.query(`insert into "Creditos"."TBL_DOCUMENTOS_GENERADOS"
       (id_credito, id_version_plantilla, nombre_archivo, contenido_pdf, variables_usadas, hash_documento)
      values ($1,$2,$3,$4,$5::jsonb,$6) returning id_documento_generado as id`, [creditoId, template.idVersion, fileName, Buffer.from(bytes), JSON.stringify(variables), hash]);
@@ -244,11 +174,27 @@ function extractVariables(content) {
     return [...new Set([...content.matchAll(/\{\{\s*([\w.]+)\s*\}\}/g)].map((match) => match[1]))];
 }
 function renderTemplate(content, variables) {
-    return content.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, key) => variables[key] ?? `{{${key}}}`);
+    return content.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, key) => (key in variables ? variables[key] || '______________' : `{{${key}}}`));
 }
-function money(value) {
-    return new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 })
-        .format(Number(value ?? 0));
+/** The financiera that issues the documents: its name, NIT and logo from the platform settings. */
+async function marcaDocumento() {
+    const [config, logo] = await Promise.all([getConfigPlataforma(), getLogo().catch(() => null)]);
+    return { razonSocial: config.razonSocial || config.nombreComercial, nit: config.nit ?? '', logo };
+}
+/** PDF of the published template of one document type (PAGARE, CONTRATO...) for a credit, or null when there is none. */
+export async function pdfDePlantillaPorTipo(tipo, creditoId) {
+    const r = await pool.query(`select id_plantilla_documento as id from "Creditos"."TBL_PLANTILLAS_DOCUMENTO"
+     where upper(tipo_documento) = upper($1) and estado = 'PUBLICADA' and coalesce(modo_plantilla, 'TEXTO') <> 'PDF_BASE'
+     order by orden nulls last, id_plantilla_documento desc limit 1`, [tipo]);
+    if (!r.rowCount)
+        return null;
+    const template = await getPublishedOrLatestVersion(r.rows[0].id);
+    return { nombre: template.nombre, contenido: await plantillaPdf(template.nombre, template.contenido, creditoId) };
+}
+/** A template's content filled with one credit's data, as a branded PDF. */
+export async function plantillaPdf(nombre, contenido, creditoId) {
+    const [variables, marca] = await Promise.all([variablesCredito(creditoId), marcaDocumento()]);
+    return Buffer.from(await createRichPdf(nombre, renderTemplate(contenido, variables), { ...marca, referencia: variables['credito.consecutivo'] }));
 }
 async function getPublishedOrLatestVersion(id) {
     const result = await pool.query(`select p.codigo, p.nombre, v.id_version_plantilla as "idVersion", v.contenido
@@ -298,7 +244,7 @@ export async function createTextPdf(title, content) {
     }
     return pdf.save();
 }
-async function createRichPdf(title, html) {
+async function createRichPdf(title, html, marca) {
     const pdf = await PDFDocument.create();
     const font = await pdf.embedFont(StandardFonts.Helvetica);
     const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
@@ -308,6 +254,27 @@ async function createRichPdf(title, html) {
     const contentWidth = width - (margin * 2);
     let page = pdf.addPage([width, height]);
     let y = height - margin;
+    const logo = marca?.logo?.mime === 'image/png' ? await pdf.embedPng(marca.logo.contenido).catch(() => null)
+        : marca?.logo && /jpe?g/.test(marca.logo.mime) ? await pdf.embedJpg(marca.logo.contenido).catch(() => null) : null;
+    // Header on every page: the financiera's logo, name and NIT.
+    const encabezado = () => {
+        if (!marca)
+            return;
+        const top = height - 30;
+        if (logo) {
+            const s = logo.scaleToFit(96, 34);
+            page.drawImage(logo, { x: margin, y: top - s.height, width: s.width, height: s.height });
+        }
+        const nombre = marca.razonSocial.toUpperCase();
+        page.drawText(nombre, { x: width - margin - bold.widthOfTextAtSize(nombre, 8.5), y: top - 12, size: 8.5, font: bold, color: rgb(0.08, 0.1, 0.13) });
+        if (marca.nit) {
+            const nit = `NIT ${marca.nit}`;
+            page.drawText(nit, { x: width - margin - font.widthOfTextAtSize(nit, 7.5), y: top - 24, size: 7.5, font, color: rgb(0.4, 0.45, 0.5) });
+        }
+        page.drawLine({ start: { x: margin, y: top - 40 }, end: { x: width - margin, y: top - 40 }, thickness: 0.6, color: rgb(0.82, 0.85, 0.89) });
+        y = top - 58;
+    };
+    encabezado();
     const blocks = parseHtmlBlocks(html);
     const hasHeading = blocks.some((block) => block.type === 'h1');
     if (!hasHeading) {
@@ -317,6 +284,7 @@ async function createRichPdf(title, html) {
     const newPage = () => {
         page = pdf.addPage([width, height]);
         y = height - margin;
+        encabezado();
     };
     for (const block of blocks) {
         if (block.type === 'page-break') {
@@ -329,7 +297,9 @@ async function createRichPdf(title, html) {
         const lines = wrapByWidth(block.text, selectedFont, size, contentWidth);
         const blockHeight = lines.length * lineHeight;
         const usablePageHeight = height - (margin * 2);
-        if (blockHeight <= usablePageHeight && y - blockHeight < margin)
+        // A heading never ends a page alone: it needs room for a few lines of the text that follows.
+        const siguiente = block.type === 'h1' || block.type === 'h2' ? 45 : 0;
+        if (blockHeight <= usablePageHeight && y - blockHeight - siguiente < margin)
             newPage();
         for (let index = 0; index < lines.length; index++) {
             if (y < margin)
@@ -351,6 +321,15 @@ async function createRichPdf(title, html) {
             y -= lineHeight;
         }
         y -= block.type === 'p' ? 6 : 12;
+    }
+    if (marca) {
+        const pages = pdf.getPages();
+        pages.forEach((p, i) => {
+            const izquierda = `Documento generado con NOMIA${marca.referencia ? ` · Crédito ${marca.referencia}` : ''}`;
+            const derecha = `Página ${i + 1} de ${pages.length}`;
+            p.drawText(izquierda, { x: margin, y: 22, size: 7, font, color: rgb(0.5, 0.55, 0.6) });
+            p.drawText(derecha, { x: width - margin - font.widthOfTextAtSize(derecha, 7), y: 22, size: 7, font, color: rgb(0.5, 0.55, 0.6) });
+        });
     }
     return pdf.save();
 }
