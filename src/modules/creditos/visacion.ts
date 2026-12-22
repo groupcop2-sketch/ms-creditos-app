@@ -204,7 +204,8 @@ export async function enviarCartaVisacion(
     `Respetados señores de ${datos.empresa || 'la empresa'}:`,
     '',
     `Adjuntamos la carta de aprobación y autorización de descuento por libranza del crédito ${datos.consecutivo} solicitado por su trabajador(a) ${datos.trabajador}, identificado(a) con cédula ${datos.cedula}.`,
-    'Les agradecemos revisarla, firmarla en papel membrete de la empresa y devolverla respondiendo a este correo.',
+    'Les agradecemos revisarla, firmarla en papel membrete de la empresa y subirla firmada ingresando con el usuario de su empresa (el mismo con el que reportan los pagos), en la sección "Cartas de aprobación".',
+    'Si aún no tienen usuario, pueden devolverla firmada respondiendo a este correo.',
     ...(nota ? ['', nota] : []),
     ...(anexo ? ['', 'También adjuntamos la autorización de descuento firmada por el trabajador.'] : []),
     '',
@@ -400,4 +401,56 @@ export async function assertAprobacionEmpresa(creditoId: number, accion: string)
   if (!(await getAprobacionEmpresa(creditoId))) {
     throw new SecurityError(`Antes de ${accion} registra la aprobación de la empresa en Visación`, 409);
   }
+}
+
+/* ── Carta firmada cargada por la empresa (usuario de empresa) ─────────────── */
+
+/** Letters waiting for the employer's signature: latest letter sent per credit of the company, without approval yet. */
+export async function cartasPendientesEmpresa(empresaId: number) {
+  await ensureVisacionesTable();
+  await ensureAprobacionEmpresaTable();
+  // shortcut: hides credits with a rejected stage instead of checking that Visación is the open stage; upload re-checks it.
+  const r = await pool.query<{ id_credito: number; consecutivo: string; trabajador: string; cedula: string; id_visacion: number; fecha: string; monto: string; plazo: number }>(
+    `select c.id_credito, c.consecutivo, c.v_nombre_cliente as trabajador, c.v_identificacion_cliente as cedula,
+       v.id_credito_visacion as id_visacion, v.fec_creacion as fecha, c.val_monto_solicitado as monto, c.num_plazo as plazo
+     from "Creditos"."TBL_CREDITOS" c
+     cross join lateral (
+       select id_credito_visacion, fec_creacion from "Creditos"."TBL_CREDITO_VISACIONES" x
+       where x.id_credito = c.id_credito order by x.fec_creacion desc limit 1
+     ) v
+     where c.id_empresa = $1
+       and not exists (select 1 from "Creditos"."TBL_CREDITO_APROBACION_EMPRESA" a where a.id_credito = c.id_credito)
+       and not exists (select 1 from "Creditos"."TBL_CREDITO_ETAPAS" ce where ce.id_credito = c.id_credito and ce.estado_etapa = 'RECHAZADA')
+     order by v.fec_creacion desc`,
+    [empresaId]
+  );
+  return r.rows.map((x) => ({
+    idCredito: x.id_credito, consecutivo: x.consecutivo, trabajador: x.trabajador, cedula: x.cedula,
+    idVisacion: x.id_visacion, fechaCarta: x.fecha, monto: Number(x.monto), plazo: x.plazo
+  }));
+}
+
+/** The letter PDF, only if its credit belongs to the company. */
+export async function cartaDeEmpresa(empresaId: number, visacionId: number) {
+  await ensureVisacionesTable();
+  const r = await pool.query<{ nombre_archivo: string; contenido_pdf: Buffer }>(
+    `select v.nombre_archivo, v.contenido_pdf from "Creditos"."TBL_CREDITO_VISACIONES" v
+     inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = v.id_credito
+     where v.id_credito_visacion = $1 and c.id_empresa = $2`,
+    [visacionId, empresaId]
+  );
+  if (!r.rowCount) throw new SecurityError('Carta no encontrada', 404);
+  return r.rows[0];
+}
+
+/** The employer uploads the signed letter: same record the credit team registers by hand, with the file mandatory. */
+export async function subirCartaFirmadaEmpresa(
+  empresaId: number,
+  creditoId: number,
+  input: { aprobadoPor: string; cargo?: string | null; fechaAprobacion: string; archivo: { nombre: string; mimeType: string; base64: string }; usuarioId: number }
+) {
+  const c = await pool.query('select 1 from "Creditos"."TBL_CREDITOS" where id_credito = $1 and id_empresa = $2', [creditoId, empresaId]);
+  if (!c.rowCount) throw new SecurityError('Crédito no encontrado', 404);
+  await registrarAprobacionEmpresa(creditoId, { ...input, observacion: 'Carta firmada cargada por la empresa desde su usuario' });
+  return cartasPendientesEmpresa(empresaId);
 }
