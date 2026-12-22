@@ -66,7 +66,11 @@ export async function sembrarPermisos(permisos: ReadonlyArray<{ code: string; de
 
 let semillaLista: Promise<void> | null = null;
 export function ensurePermisosEtapa() {
-  semillaLista ??= sembrarPermisos(PERMISOS_ETAPA, 'creditos:create').catch((err) => { semillaLista = null; throw err; });
+  semillaLista ??= sembrarPermisos([
+    ...PERMISOS_ETAPA,
+    // Used by routes (assign seller, payroll transfer, annul documents) but never seeded before.
+    { code: 'creditos:update', descripcion: 'Modificar créditos: asesor, pagaduría, documentos' }
+  ], 'creditos:create').catch((err) => { semillaLista = null; throw err; });
   return semillaLista;
 }
 
