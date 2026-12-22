@@ -79,7 +79,8 @@ export async function getPeriodoEmpresa(empresaId: number, periodo: string, line
     // Only what the company needs: no internal data of the credit.
     cuenta: cuenta && {
       consecutivo: cuenta.consecutivo, estado: cuenta.estado, total: cuenta.total,
-      detalle: cuenta.detalle.map((d) => ({ idCredito: d.idCredito, consecutivo: d.consecutivo, identificacion: d.identificacion, nombre: d.nombre, total: d.total }))
+      detalle: cuenta.detalle.map((d) => ({ idCredito: d.idCredito, consecutivo: d.consecutivo, identificacion: d.identificacion, nombre: d.nombre, total: d.total,
+        numeroCuota: d.numeroCuota, totalCuotas: d.totalCuotas, cuotasPendientes: d.cuotasPendientes }))
     },
     reporte: reporte ? { ...mapReporte(reporte), pagos: reporte.pagos } : null,
     puedeReportar: Boolean(cuenta && ['GENERADA', 'ENVIADA'].includes(cuenta.estado) && !cierre.rowCount),
