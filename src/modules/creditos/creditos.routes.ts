@@ -7,7 +7,7 @@ import { z } from 'zod';
 import type { JwtUserPayload } from '../../types/auth.js';
 import { listCreditoEstudios, registrarEstudioCredito } from './estudio-credito.js';
 import { getSoporteClienteArchivo, listSoportesCliente, revisarSoporteCliente } from './soportes-cliente.js';
-import { getDocumentoAdicionalArchivo, listDocumentosAdicionales, subirDocumentoAdicional } from './documentos-adicionales.js';
+import { anularDocumentoAdicional, getDocumentoAdicionalArchivo, listDocumentosAdicionales, subirDocumentoAdicional } from './documentos-adicionales.js';
 import { ensurePermisosEtapa, requirePermisoEtapa } from './permisos-etapa.js';
 import { TIPOS_CERTIFICADO } from './certificados.js';
 import { listTraslados, MOTIVOS_TRASLADO, trasladarPagaduria } from './traslados.js';
@@ -589,6 +589,13 @@ export async function creditosRoutes(app: FastifyInstance) {
       content: await file.toBuffer(),
       usuarioId: user?.sub ? Number(user.sub) : null
     });
+  });
+
+  app.post('/documentos-adicionales/:id/anular', { preHandler: [app.authenticate, requirePermission('creditos:update')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const body = z.object({ motivo: z.string().trim().min(5, 'Escribe el motivo de la anulación').max(300) }).parse(request.body);
+    const user = request.user as JwtUserPayload | undefined;
+    return anularDocumentoAdicional(params.id, body.motivo, user?.sub ? Number(user.sub) : null);
   });
 
   app.get('/documentos-adicionales/:id/archivo', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request, reply) => {
