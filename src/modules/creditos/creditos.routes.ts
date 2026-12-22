@@ -50,7 +50,8 @@ import {
   uploadCreditoPagoSoporte,
   updateCreditoDocumento,
   updateCreditoEtapa,
-  ensureEgresos
+  ensureEgresos,
+  asignarAsesorCredito
 } from './creditos.service.js';
 
 const creditoSchema = z.object({
@@ -250,6 +251,13 @@ export async function creditosRoutes(app: FastifyInstance) {
   app.get('/:id/traslados', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
     const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
     return listTraslados(params.id);
+  });
+
+  app.put('/:id/asesor', { preHandler: [app.authenticate, requirePermission('creditos:update')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const body = z.object({ comercialId: z.coerce.number().int().positive().nullable() }).parse(request.body);
+    const user = request.user as JwtUserPayload | undefined;
+    return asignarAsesorCredito(params.id, body.comercialId, user?.sub ? Number(user.sub) : null);
   });
 
   app.post('/:id/traslado-pagaduria', { preHandler: [app.authenticate, requirePermission('creditos:update')] }, async (request) => {

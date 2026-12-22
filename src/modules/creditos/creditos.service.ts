@@ -72,6 +72,7 @@ interface CreditoRow {
   empleado: string | null;
   id_comercial: number | null;
   comercial: string | null;
+  codigo_comercial: string | null;
   v_identificacion_cliente: string;
   v_nombre_cliente: string;
   v_correo_cliente: string | null;
@@ -1415,6 +1416,7 @@ function mapCredito(row: CreditoRow) {
     empleado: row.empleado,
     idComercial: row.id_comercial,
     comercial: row.comercial,
+    codigoComercial: row.codigo_comercial,
     identificacionCliente: row.v_identificacion_cliente,
     nombreCliente: row.v_nombre_cliente,
     correoCliente: row.v_correo_cliente,
@@ -1439,6 +1441,7 @@ const creditoSelect = `
     l.v_razon_social as libranzera, em.v_razon_social as empresa,
     emp.v_nombre_completo as empleado,
     concat_ws(' ', co.v_primer_nombre, co.v_primer_apell) as comercial,
+    co.v_codigo_vendedor as codigo_comercial,
     e.v_descripcion as estado,
     (select count(*)::int from "Creditos"."TBL_CREDITO_DOCUMENTOS" d where d.id_credito = c.id_credito) as documentos,
     (select count(*)::int from "Creditos"."TBL_CREDITO_ETAPAS" et where et.id_credito = c.id_credito) as etapas
@@ -1458,7 +1461,7 @@ export async function listCreditosCatalogs() {
     const libranzeras = await client.query<CatalogRow>('select id_libranzera as id, v_razon_social as nombre from "Creditos"."TBL_LIBRANZERAS" order by v_razon_social');
     const empresas = await client.query<CatalogRow>('select id_empresa as id, v_razon_social as nombre from "Creditos"."TBL_EMPRESAS" order by v_razon_social');
     const empleados = await client.query<CatalogRow>(`select id_empleado_empresa as id, concat_ws(' - ', v_identificacion, v_nombre_completo) as nombre from "Creditos"."TBL_EMPLEADOS_EMPRESA" order by v_nombre_completo`);
-    const comerciales = await client.query<CatalogRow>(`select id_comercial as id, concat_ws(' ', v_primer_nombre, v_primer_apell) as nombre from "Creditos"."TBL_COMERCIALES" order by v_primer_nombre, v_primer_apell`);
+    const comerciales = await client.query<CatalogRow>(`select id_comercial as id, concat_ws(' ', v_primer_nombre, v_primer_apell) || coalesce(' (' || nullif(trim(v_codigo_vendedor), '') || ')', '') as nombre from "Creditos"."TBL_COMERCIALES" order by v_primer_nombre, v_primer_apell`);
 
     return {
       productos: productos.rows,
@@ -4086,4 +4089,27 @@ export async function responderPropuestaCredito(creditoId: number, propuestaId: 
       return { estado };
     } catch (error) { await client.query('rollback'); throw error; }
   });
+}
+
+/** Assigns (or clears with null) the seller of an existing credit; the seller then sees it in their screen. */
+export async function asignarAsesorCredito(creditoId: number, comercialId: number | null, usuarioId: number | null) {
+  let nuevo: string | null = null;
+  if (comercialId) {
+    const co = await pool.query<{ nombre: string; codigo: string | null }>(
+      'select v_nombre_completo as nombre, v_codigo_vendedor as codigo from "Creditos"."TBL_COMERCIALES" where id_comercial = $1', [comercialId]);
+    if (!co.rowCount) throw new SecurityError('Asesor no encontrado', 404);
+    nuevo = `${co.rows[0].nombre}${co.rows[0].codigo ? ` (${co.rows[0].codigo})` : ''}`;
+  }
+  // The old seller is read in the same statement that replaces it.
+  const r = await pool.query<{ anterior: string | null }>(
+    `update "Creditos"."TBL_CREDITOS" c set id_comercial = $2
+     from (select id_credito, (select v_nombre_completo from "Creditos"."TBL_COMERCIALES" where id_comercial = x.id_comercial) as anterior
+           from "Creditos"."TBL_CREDITOS" x where x.id_credito = $1) old
+     where c.id_credito = old.id_credito returning old.anterior`, [creditoId, comercialId]);
+  if (!r.rowCount) throw new SecurityError('Credito no encontrado', 404);
+  await pool.query(
+    `insert into "Creditos"."TBL_CREDITO_HISTORIAL" (id_credito, accion, observacion, id_usuario) values ($1, 'ASESOR_ASIGNADO', $2, $3)`,
+    [creditoId, `Asesor: ${r.rows[0].anterior ?? 'ninguno'} → ${nuevo ?? 'ninguno'}`, usuarioId]
+  ).catch(() => undefined); // history is informative; the seller is already assigned
+  return { updated: true };
 }

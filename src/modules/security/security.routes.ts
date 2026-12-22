@@ -29,14 +29,16 @@ import {
   updateRole,
   updateUser
 } from './security.service.js';
-import { esVendedor, type JwtUserPayload } from '../../types/auth.js';
+import { esVendedor, soloRolesVendedor, type JwtUserPayload } from '../../types/auth.js';
 import { empresaDeUsuario } from '../pagadurias/usuarios-empresa.js';
-import { asociarAsesor, listAsesoresParaUsuarios, vendedorDeUsuario } from '../comerciales/usuarios-vendedor.js';
+import { asociarAsesor, listAsesoresParaUsuarios, permisosRolVendedor, vendedorDeUsuario } from '../comerciales/usuarios-vendedor.js';
 import { assertGestionSuperAdmin, getEstadoLicencia, PERMISO_SUPERADMIN } from '../plataforma/plataforma.service.js';
 
 const loginSchema = z.object({
   username: z.string().min(1),
-  password: z.string().min(1)
+  password: z.string().min(1),
+  /** Only for users that are seller and something else: which profile to enter with. */
+  perfil: z.enum(['interno', 'vendedor']).optional()
 });
 
 const userSchema = z.object({
@@ -128,19 +130,28 @@ export async function securityRoutes(app: FastifyInstance) {
       return reply.code(403).send({ message: `${licencia.motivo}. Contacta al proveedor del software.` });
     }
     const [empresa, vendedor] = await Promise.all([empresaDeUsuario(user.id), vendedorDeUsuario(user.id)]);
-    if (vendedor && !vendedor.activo) return reply.code(403).send({ message: 'Tu acceso de vendedor está inactivo. Comunícate con la financiera.' });
+    // Seller and also another role (e.g. administrator): they choose which profile to enter with.
+    const mixto = Boolean(vendedor && !soloRolesVendedor(user.roles));
+    if (mixto && !body.perfil) {
+      return { elegirPerfil: true, perfiles: [
+        { codigo: 'interno', nombre: user.roles.join(', '), detalle: 'Acceso completo según tus roles' },
+        { codigo: 'vendedor', nombre: 'Vendedor', detalle: `Estado de los créditos de ${vendedor!.nombre}` }
+      ] };
+    }
+    const comoVendedor = vendedor && (!mixto || body.perfil === 'vendedor') ? vendedor : null;
+    if (comoVendedor && !comoVendedor.activo) return reply.code(403).send({ message: 'Tu acceso de vendedor está inactivo. Comunícate con la financiera.' });
+    const perfil = comoVendedor && mixto ? { roles: ['VENDEDOR'], permissions: await permisosRolVendedor() } : { roles: user.roles, permissions: user.permissions };
     const token = await reply.jwtSign({
       sub: String(user.id),
       username: user.username,
-      roles: user.roles,
-      permissions: user.permissions,
+      ...perfil,
       ...(empresa ? { empresaId: empresa.id } : {}),
-      ...(vendedor ? { comercialId: vendedor.id } : {})
+      ...(comoVendedor ? { comercialId: comoVendedor.id } : {})
     });
 
     return {
       token,
-      user: { ...user, empresa, vendedor: perfilVendedor(user, vendedor) }
+      user: { ...user, ...perfil, empresa, vendedor: perfilVendedor({ ...user, ...perfil }, comoVendedor) }
     };
   });
 
@@ -172,8 +183,14 @@ export async function securityRoutes(app: FastifyInstance) {
   });
 
   app.get('/auth/me', { preHandler: [app.authenticate] }, async (request) => {
-    const id = Number((request.user as JwtUserPayload).sub);
+    const token = request.user as JwtUserPayload;
+    const id = Number(token.sub);
     const [user, vendedor] = await Promise.all([getCurrentUser(id), vendedorDeUsuario(id)]);
+    // A user with both profiles keeps the one chosen at login (the token says which).
+    if (vendedor && !soloRolesVendedor(user.roles)) {
+      if (!token.comercialId) return { ...user, vendedor: null };
+      return { ...user, roles: ['VENDEDOR'], permissions: await permisosRolVendedor(), vendedor: perfilVendedor(user, vendedor) };
+    }
     return { ...user, vendedor: perfilVendedor(user, vendedor) };
   });
 

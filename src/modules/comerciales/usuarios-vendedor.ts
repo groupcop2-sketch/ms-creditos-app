@@ -1,7 +1,7 @@
 import { pool } from '../../lib/db.js';
 import { estadoSolicitudDe, type EstadoGrupo } from '../creditos/creditos.service.js';
 import { createUser, listRoles, SecurityError } from '../security/security.service.js';
-import { soloRolesVendedor } from '../../types/auth.js';
+import { ROLES_VENDEDOR } from '../../types/auth.js';
 
 /** Logins that belong to a seller. Being linked here limits the user to /vendedor, whatever roles they have. */
 let lista: Promise<void> | null = null;
@@ -42,14 +42,12 @@ export async function asociarAsesor(usuarioId: number, comercialId: number | nul
     await pool.query('delete from "Creditos"."TBL_USUARIO_COMERCIAL" where id_usuario = $1', [usuarioId]);
     return { updated: true };
   }
-  const r = await pool.query<{ roles: string[]; existe: boolean; ocupado: boolean }>(
-    `select array(select r.v_nom_rol::text from "Creditos"."TBL_USUARIO_ROLES" ur inner join "Creditos"."TBL_ROLES" r on r.id_rol = ur.id_rol where ur.id_usuario = $1) as roles,
-       exists (select 1 from "Creditos"."TBL_COMERCIALES" where id_comercial = $2) as existe,
+  const r = await pool.query<{ existe: boolean; ocupado: boolean }>(
+    `select exists (select 1 from "Creditos"."TBL_COMERCIALES" where id_comercial = $2) as existe,
        exists (select 1 from "Creditos"."TBL_USUARIO_COMERCIAL" where id_comercial = $2 and id_usuario <> $1) as ocupado`, [usuarioId, comercialId]);
-  const { roles, existe, ocupado } = r.rows[0];
+  const { existe, ocupado } = r.rows[0];
   if (!existe) throw new SecurityError('Asesor no encontrado', 404);
-  // The link hides everything else: it would lock an administrator out.
-  if (!soloRolesVendedor(roles)) throw new SecurityError('Solo se puede asociar un asesor a un usuario que tenga únicamente el rol Vendedor', 409);
+  // A user with other roles too chooses the profile at login (see /auth/login), so the link no longer locks them out.
   if (ocupado) throw new SecurityError('Ese asesor ya está asociado a otro usuario', 409);
   await pool.query(`insert into "Creditos"."TBL_USUARIO_COMERCIAL" (id_usuario, id_comercial) values ($1, $2)
     on conflict (id_usuario) do update set id_comercial = excluded.id_comercial`, [usuarioId, comercialId]);
@@ -73,6 +71,11 @@ export async function crearUsuarioVendedor(comercialId: number, input: { nombreU
   const user = await createUser({
     ...input, roleIds: rol ? [rol.id] : [], primerNombre: c.v_primer_nombre, segundoNombre: c.v_seg_nombre, primerApellido: c.v_primer_apell, segundoApellido: c.v_seg_apell,
     nombreCompleto: c.v_nombre_completo, correo: c.v_correo, telefono: c.v_telefono, identificacion: c.v_identificacion, idTipoIdentificacion: c.id_tip_identificacion
+  }).catch((err) => {
+    if (err instanceof SecurityError && err.statusCode === 409) {
+      throw new SecurityError('Ya existe un usuario con ese nombre, correo o identificación. Si esta persona ya tiene usuario (por ejemplo, administrador), asócielo a este asesor en Seguridad → Usuarios → Asesor comercial: al ingresar elegirá con qué perfil entrar.', 409);
+    }
+    throw err;
   });
   try {
     await pool.query('insert into "Creditos"."TBL_USUARIO_COMERCIAL" (id_usuario, id_comercial) values ($1, $2)', [user.id, comercialId]);
@@ -82,6 +85,17 @@ export async function crearUsuarioVendedor(comercialId: number, input: { nombreU
     throw err;
   }
   return { id: user.id, usuario: user.username };
+}
+
+/** Permissions of the seller roles: what a user with other roles too gets when entering as seller. */
+export async function permisosRolVendedor() {
+  const r = await pool.query<{ permiso: string }>(
+    `select distinct p.v_nom_permiso as permiso
+     from "Creditos"."TBL_ROL_SUBMODULO_PERMISO" rsp
+     inner join "Creditos"."TBL_PERMISOS" p on p.id_permiso = rsp.id_permiso
+     inner join "Creditos"."TBL_ROLES" r on r.id_rol = rsp.id_rol
+     where upper(trim(r.v_nom_rol)) = any($1::text[]) order by 1`, [ROLES_VENDEDOR]);
+  return r.rows.map((x) => x.permiso);
 }
 
 const GRUPOS: Array<[EstadoGrupo, string]> = [

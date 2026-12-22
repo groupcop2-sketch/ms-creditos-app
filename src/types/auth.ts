@@ -9,7 +9,7 @@ export interface JwtUserPayload {
   comercialId?: number;
 }
 
-const ROLES_VENDEDOR = ['VENDEDOR', 'COMERCIAL', 'ASESOR', 'ASESOR COMERCIAL'];
+export const ROLES_VENDEDOR = ['VENDEDOR', 'COMERCIAL', 'ASESOR', 'ASESOR COMERCIAL'];
 export const soloRolesVendedor = (roles: string[] = []) => roles.every((r) => ROLES_VENDEDOR.includes(r.trim().toUpperCase()));
 
 /** Sellers only see their own credits: a login linked to a seller, or one whose every role is a seller role (linked or not). */
