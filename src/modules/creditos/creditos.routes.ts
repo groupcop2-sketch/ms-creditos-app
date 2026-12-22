@@ -72,9 +72,11 @@ const creditoSchema = z.object({
 const simulacionSchema = z.object({
   idProductoCredito: z.coerce.number().int().positive(),
   idEmpleadoEmpresa: z.coerce.number().int().positive().nullable().optional(),
-  montoSolicitado: z.coerce.number().positive(),
+  montoSolicitado: z.coerce.number().positive().nullable().optional(),
   plazo: z.coerce.number().int().positive(),
-  tasa: z.coerce.number().nonnegative().nullable().optional()
+  tasa: z.coerce.number().nonnegative().nullable().optional(),
+  cuota: z.coerce.number().positive().max(1e12).nullable().optional(),
+  idCalificacionFianza: z.coerce.number().int().positive().nullable().optional()
 });
 
 const etapaUpdateSchema = z.object({
@@ -283,7 +285,8 @@ export async function creditosRoutes(app: FastifyInstance) {
   });
 
   const condicionesSchema = z.object({
-    monto: z.number().positive().max(1e12),
+    monto: z.number().positive().max(1e12).optional(),
+    cuota: z.number().positive().max(1e12).optional(),
     plazo: z.number().int().positive().max(600),
     idFianzaCalificacion: z.number().int().positive().nullable().optional()
   });

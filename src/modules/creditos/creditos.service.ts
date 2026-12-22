@@ -45,9 +45,12 @@ export interface SimularCreditoInput {
   idProductoCredito: number;
   idEmpleadoEmpresa?: number | null;
   idEmpresa?: number | null;
-  montoSolicitado: number;
+  montoSolicitado?: number | null;
   plazo: number;
   tasa?: number | null;
+  /** Installment the client can pay: the answer is the largest amount whose installment fits. */
+  cuota?: number | null;
+  idCalificacionFianza?: number | null;
 }
 
 export interface RegistrarLiquidacionDefinitivaInput {
@@ -1521,20 +1524,24 @@ export async function simularCredito(input: SimularCreditoInput) {
     );
     if (!producto.rowCount) throw new SecurityError('Producto de credito no encontrado', 404);
 
-    const monto = nullableNumber(input.montoSolicitado);
     const plazo = nullableNumber(input.plazo);
-    if (!monto || monto <= 0) throw new SecurityError('El monto solicitado debe ser mayor a cero', 400);
     if (!plazo || plazo <= 0) throw new SecurityError('El plazo debe ser mayor a cero', 400);
 
     const product = producto.rows[0];
     const minMonto = product.monto_minimo ? Number(product.monto_minimo) : null;
     const maxMonto = product.monto_maximo ? Number(product.monto_maximo) : null;
+    const ctx = await contextoCalculo(client, input.idProductoCredito);
+    const fianza = input.idCalificacionFianza ? (await fianzasDisponibles(client)).find((f) => f.id === input.idCalificacionFianza) ?? null : null;
+    const cuota = nullableNumber(input.cuota);
+    const monto = cuota ? montoMaximoPrestamo((m) => calcularConContexto(ctx, m, plazo, null, fianza).resumen.cuotaEstimada, cuota, plazo, { minimo: minMonto, maximo: maxMonto }) : nullableNumber(input.montoSolicitado);
+    if (cuota && !monto) throw new SecurityError(`Con una cuota de ${cuota.toLocaleString('es-CO')} a ${plazo} meses no alcanza el valor mínimo de la línea${minMonto ? ` (${minMonto.toLocaleString('es-CO')})` : ''}. Sube la cuota o el plazo.`, 400);
+    if (!monto || monto <= 0) throw new SecurityError('El monto solicitado debe ser mayor a cero', 400);
     if (minMonto !== null && monto < minMonto) throw new SecurityError(`El monto minimo para este producto es ${minMonto}`, 400);
     if (maxMonto !== null && monto > maxMonto) throw new SecurityError(`El monto maximo para este producto es ${maxMonto}`, 400);
     if (product.plazo_minimo !== null && plazo < product.plazo_minimo) throw new SecurityError(`El plazo minimo para este producto es ${product.plazo_minimo} meses`, 400);
     if (product.plazo_maximo !== null && plazo > product.plazo_maximo) throw new SecurityError(`El plazo maximo para este producto es ${product.plazo_maximo} meses`, 400);
 
-    const calculo = await calcularCreditoConfigurado(client, input.idProductoCredito, monto, plazo);
+    const calculo = calcularConContexto(ctx, monto, plazo, null, fianza);
     const { resumen, atributos, plan } = calculo;
 
     return {
@@ -1549,7 +1556,8 @@ export async function simularCredito(input: SimularCreditoInput) {
       },
       resumen,
       atributos,
-      plan
+      plan,
+      fianzaAplicada: fianza ? { id: fianza.id, nombre: fianza.nombre, porcentaje: fianza.porcentaje } : null
     };
   });
 }
@@ -3951,7 +3959,8 @@ async function fianzasDisponibles(client: ClientLike) {
   return r.rows.map((x) => ({ id: x.id, nombre: x.nombre, porcentaje: Number(x.porcentaje) }));
 }
 
-type EntradaCondiciones = { monto: number; plazo: number; idFianzaCalificacion?: number | null };
+/** With cuota, monto is the largest amount whose installment fits it. */
+type EntradaCondiciones = { monto?: number; cuota?: number; plazo: number; idFianzaCalificacion?: number | null };
 
 /** undefined = keep the credit's current fianza; null = product default; id = that catalog rating. */
 async function resolverFianza(client: ClientLike, credito: CreditoRow, id: number | null | undefined) {
@@ -3967,10 +3976,14 @@ async function evaluarCondiciones(client: ClientLike, creditoId: number, input: 
   const { limites, cuotaMaxima, ctx } = base;
   if (limites.plazoMinimo && input.plazo < limites.plazoMinimo) throw new SecurityError(`El plazo mínimo del producto es ${limites.plazoMinimo} meses`, 400);
   if (limites.plazoMaximo && input.plazo > limites.plazoMaximo) throw new SecurityError(`El plazo máximo del producto es ${limites.plazoMaximo} meses`, 400);
-  if (limites.montoMinimo && input.monto < limites.montoMinimo) throw new SecurityError(`El valor mínimo del producto es ${limites.montoMinimo.toLocaleString('es-CO')}`, 400);
-  if (limites.montoMaximo && input.monto > limites.montoMaximo) throw new SecurityError(`El valor máximo del producto es ${limites.montoMaximo.toLocaleString('es-CO')}`, 400);
+  if (limites.montoMinimo && input.monto != null && input.monto < limites.montoMinimo) throw new SecurityError(`El valor mínimo del producto es ${limites.montoMinimo.toLocaleString('es-CO')}`, 400);
+  if (limites.montoMaximo && input.monto != null && input.monto > limites.montoMaximo) throw new SecurityError(`El valor máximo del producto es ${limites.montoMaximo.toLocaleString('es-CO')}`, 400);
   const fianza = await resolverFianza(client, base.credito, input.idFianzaCalificacion);
-  const calculo = calcularConContexto(ctx, input.monto, input.plazo, null, fianza.fianza);
+  const monto = input.cuota
+    ? montoMaximoPrestamo((m) => calcularConContexto(ctx, m, input.plazo, null, fianza.fianza).resumen.cuotaEstimada, input.cuota, input.plazo, { minimo: limites.montoMinimo, maximo: limites.montoMaximo })
+    : input.monto;
+  if (!monto) throw new SecurityError(input.cuota ? `Con una cuota de ${input.cuota.toLocaleString('es-CO')} a ${input.plazo} meses no alcanza el valor mínimo del producto. Sube la cuota o el plazo.` : 'Indica el valor o la cuota', 400);
+  const calculo = calcularConContexto(ctx, monto, input.plazo, null, fianza.fianza);
   const valorMaximo = cuotaMaxima == null ? null : montoMaximoPrestamo(
     (monto) => calcularConContexto(ctx, monto, input.plazo, null, fianza.fianza).resumen.cuotaEstimada,
     cuotaMaxima, input.plazo, { minimo: limites.montoMinimo, maximo: limites.montoMaximo });

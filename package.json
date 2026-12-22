@@ -21,7 +21,8 @@
     "test:enlaces-portal": "tsx --env-file=.env scripts/test-enlaces-portal.mts",
     "test:traslados": "tsx --env-file=.env scripts/test-traslados.mts",
     "test:reporte": "node --import tsx --test scripts/test-reporte-creditos.mjs",
-    "test:documentos": "tsx --env-file=.env scripts/test-documentos-legales.mts"
+    "test:documentos": "tsx --env-file=.env scripts/test-documentos-legales.mts",
+    "test:simular-cuota": "tsx --env-file=.env scripts/test-simular-cuota.mts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1146.0",
