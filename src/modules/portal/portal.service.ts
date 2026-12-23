@@ -1,6 +1,7 @@
 import bcrypt from 'bcryptjs';
 import crypto from 'node:crypto';
 import { sendMail } from '../../lib/mailer.js';
+import { correoContrasenaCambiada } from '../../lib/correos-cuenta.js';
 import { pool } from '../../lib/db.js';
 import { createCredito, propuestasPendientes, responderPropuestaCredito, simularCredito } from '../creditos/creditos.service.js';
 import { SecurityError } from '../security/security.service.js';
@@ -91,6 +92,7 @@ interface ClientePortalRow {
   val_neto: string | null;
   ind_tiene_embargos: boolean;
   ind_correo_confirmado: boolean;
+  ind_cambiar_password?: boolean;
   estado: string | null;
 }
 
@@ -132,10 +134,19 @@ function mapCliente(row: ClientePortalRow) {
     neto: row.val_neto ? Number(row.val_neto) : null,
     tieneEmbargos: row.ind_tiene_embargos,
     correoConfirmado: row.ind_correo_confirmado,
+    debeCambiarPassword: Boolean(row.ind_cambiar_password),
     perfilCompleto: Boolean(row.id_empresa && row.id_empleado_empresa && row.v_cargo && row.tipo_contrato && row.fec_ingreso && row.val_salario),
     estado: row.estado
   };
 }
+
+const esc = (v: string) => v.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!));
+
+let columnaCambio: Promise<unknown> | null = null;
+/** The password typed at registration is temporary: the first login asks for a new one. */
+const ensureColumnaCambioPassword = () =>
+  (columnaCambio ??= pool.query('alter table "Creditos"."TBL_CLIENTES_PORTAL" add column if not exists ind_cambiar_password boolean not null default false')
+    .catch((e) => { columnaCambio = null; throw e; }));
 
 const clienteSelect = `
   select cp.*, e.v_razon_social as empresa, e.v_codigo as codigo_empresa,
@@ -187,6 +198,7 @@ async function resolveTipIdentificacion(id?: number | null): Promise<number | nu
 }
 
 export async function registerPortalClient(input: PortalRegisterInput) {
+  await ensureColumnaCambioPassword();
   const duplicate = await pool.query(
     'select 1 from "Creditos"."TBL_CLIENTES_PORTAL" where lower(v_correo) = lower($1) or v_identificacion = $2 limit 1',
     [normalizeText(input.correo), normalizeText(input.identificacion)]
@@ -206,8 +218,8 @@ export async function registerPortalClient(input: PortalRegisterInput) {
         id_empresa, id_empleado_empresa, id_tip_identificacion, v_identificacion,
         v_primer_nombre, v_segundo_nombre, v_primer_apellido, v_segundo_apellido,
         v_nombre_completo, v_correo, v_telefono, v_password_hash, v_cargo,
-        id_tipo_contrato, fec_ingreso, val_salario, val_neto, ind_tiene_embargos, id_estado
-      ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+        id_tipo_contrato, fec_ingreso, val_salario, val_neto, ind_tiene_embargos, id_estado, ind_cambiar_password
+      ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,true)
       returning id_cliente_portal`,
       [
         null,
@@ -317,11 +329,13 @@ export async function registerPortalClient(input: PortalRegisterInput) {
       const mail = await sendMail({
       to: cliente.correo,
       subject: 'Bienvenido al portal de creditos P&S',
-      text: `Hola ${cliente.nombreCompleto}. Tu registro fue creado. Activa tu cuenta en este enlace: ${confirmUrl}`,
+      text: `Hola ${cliente.nombreCompleto}. Tu registro fue creado. Usuario: tu cédula o correo. Contraseña temporal: ${input.password} (al ingresar por primera vez deberás cambiarla). Activa tu cuenta en este enlace: ${confirmUrl}`,
       html: `
         <div style="font-family:Arial,sans-serif;color:#172231">
-          <h2>Bienvenido, ${cliente.nombreCompleto}</h2>
+          <h2>Bienvenido, ${esc(cliente.nombreCompleto)}</h2>
           <p>Tu registro en el portal de creditos fue creado correctamente.</p>
+          <p>Usuario: <strong>tu cédula o correo</strong><br>Contraseña temporal: <strong>${esc(input.password)}</strong></p>
+          <p>Al ingresar por primera vez el portal te pedirá cambiar la contraseña temporal por una propia.</p>
           <p>Activa tu cuenta para ingresar y completar tu información laboral.</p>
           <p><a href="${confirmUrl}" style="display:inline-block;background:#164d83;color:white;padding:12px 18px;border-radius:6px;text-decoration:none">Activar cuenta</a></p>
           <p style="color:#5d6e7c;font-size:13px">Si el boton no abre, copia este enlace: ${confirmUrl}</p>
@@ -408,6 +422,7 @@ export async function completePortalLaborProfile(clienteId: number, input: Porta
 }
 
 export async function loginPortalClient(input: PortalLoginInput) {
+  await ensureColumnaCambioPassword();
   const result = await pool.query<ClientePortalRow>(
     `${clienteSelect} where cp.v_identificacion = $1 or lower(cp.v_correo) = lower($1) limit 1`,
     [normalizeText(input.identificacion)]
@@ -424,6 +439,7 @@ export async function loginPortalClient(input: PortalLoginInput) {
 }
 
 export async function getPortalClientById(clienteId: number) {
+  await ensureColumnaCambioPassword();
   const result = await pool.query<ClientePortalRow>(`${clienteSelect} where cp.id_cliente_portal = $1 limit 1`, [clienteId]);
   if (!result.rowCount) throw new SecurityError('Cliente no encontrado', 404);
   return mapCliente(result.rows[0]);
@@ -517,7 +533,7 @@ export async function resetPortalPassword(input: PortalResetPasswordInput) {
     await client.query('begin');
     // The link arrived at the client's email, so it also activates the account.
     await client.query(
-      'update "Creditos"."TBL_CLIENTES_PORTAL" set v_password_hash = $1, ind_correo_confirmado = true, fec_actualizacion = now() where id_cliente_portal = $2',
+      'update "Creditos"."TBL_CLIENTES_PORTAL" set v_password_hash = $1, ind_correo_confirmado = true, ind_cambiar_password = false, fec_actualizacion = now() where id_cliente_portal = $2',
       [passwordHash, tokenResult.rows[0].id_cliente_portal]
     );
     await client.query(
@@ -532,7 +548,13 @@ export async function resetPortalPassword(input: PortalResetPasswordInput) {
     client.release();
   }
 
+  await avisarCambioPortal(tokenResult.rows[0].id_cliente_portal);
   return { updated: true };
+}
+
+async function avisarCambioPortal(clienteId: number) {
+  const c = await getPortalClientById(clienteId);
+  await correoContrasenaCambiada({ correo: c.correo, nombre: c.nombreCompleto, url: await baseEnlacesPortal() });
 }
 
 /** Change from inside the portal: the current password is required. */
@@ -542,8 +564,9 @@ export async function changePortalPassword(clienteId: number, actual: string, nu
   // 400, not 401: the session is fine, the typed password is not.
   if (!(await bcrypt.compare(actual, r.rows[0].v_password_hash))) throw new SecurityError('La contraseña actual no es correcta', 400);
   if (actual === nueva) throw new SecurityError('La nueva contraseña debe ser diferente a la actual', 400);
-  await pool.query('update "Creditos"."TBL_CLIENTES_PORTAL" set v_password_hash = $1, fec_actualizacion = now() where id_cliente_portal = $2',
+  await pool.query('update "Creditos"."TBL_CLIENTES_PORTAL" set v_password_hash = $1, ind_cambiar_password = false, fec_actualizacion = now() where id_cliente_portal = $2',
     [await bcrypt.hash(nueva, 10), clienteId]);
+  await avisarCambioPortal(clienteId);
   return { updated: true };
 }
 

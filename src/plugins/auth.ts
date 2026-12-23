@@ -24,6 +24,8 @@ export async function registerAuthPlugin(app: FastifyInstance) {
     // Client-portal tokens, payroll-company and seller logins are signed with the same key: keep them out of the admin API.
     const user = request.user as JwtUserPayload & { portal?: boolean };
     if (user.portal) return reply.code(401).send({ message: 'No autorizado' });
+    // Every internal login, payroll company and seller included, must be able to replace its temporary password.
+    if (request.routeOptions.url === '/api/v1/security/auth/cambiar-contrasena') return;
     if (user.empresaId && !request.routeOptions.url?.startsWith('/api/v1/empresa-pagos/')) {
       return reply.code(403).send({ message: 'Tu usuario solo tiene acceso al reporte de pagos de tu empresa' });
     }

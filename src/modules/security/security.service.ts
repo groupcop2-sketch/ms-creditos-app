@@ -3,6 +3,16 @@ import type { ClientLike } from '../../lib/db.js';
 import { pool } from '../../lib/db.js';
 import { ensureMenu, MENU, permisoMenu, permisosDelMenu } from './menu.js';
 import type { JwtUserPayload, SecurityUserProfile } from '../../types/auth.js';
+import { env } from '../../config/env.js';
+import { correoBienvenida, correoContrasenaCambiada } from '../../lib/correos-cuenta.js';
+
+const urlApp = () => env.APP_PUBLIC_URL.replace(/\/$/, '');
+
+let columnaCambio: Promise<unknown> | null = null;
+/** Users created with a temporary password must replace it at their first login. */
+const ensureColumnaCambioContrasena = () =>
+  (columnaCambio ??= pool.query('alter table "Creditos"."TBL_USUARIOS" add column if not exists ind_cambiar_contrasena boolean not null default false')
+    .catch((e) => { columnaCambio = null; throw e; }));
 
 export class SecurityError extends Error {
   constructor(
@@ -115,6 +125,7 @@ interface UserListRow {
   id_estado: number;
   estado: string;
   roles: string[] | null;
+  ind_cambiar_contrasena?: boolean;
 }
 
 interface RoleRow {
@@ -379,8 +390,9 @@ async function getUserPermissions(client: ClientLike, userId: number) {
 }
 
 async function mapUserProfile(client: ClientLike, userId: number): Promise<SecurityUserProfile> {
+  await ensureColumnaCambioContrasena();
   const userResult = await client.query<UserListRow>(
-    'select u.id_usuario, u.v_primer_nombre, u.v_segundo_nombre, u.v_primer_apellido, u.v_segundo_apellido, u.v_nom_completo, u.v_nom_usuario, u.v_correo, u.v_telefono, u.v_identificacion, u.id_tip_identificacion, u.id_estado, e.v_descripcion as estado, coalesce(array_agg(distinct r.v_nom_rol) filter (where r.v_nom_rol is not null), array[]::varchar[]) as roles from "Creditos"."TBL_USUARIOS" u inner join "Creditos"."TBL_ESTADOS" e on e.id_estado = u.id_estado left join "Creditos"."TBL_USUARIO_ROLES" ur on ur.id_usuario = u.id_usuario left join "Creditos"."TBL_ROLES" r on r.id_rol = ur.id_rol where u.id_usuario = $1 group by u.id_usuario, u.v_primer_nombre, u.v_segundo_nombre, u.v_primer_apellido, u.v_segundo_apellido, u.v_nom_completo, u.v_nom_usuario, u.v_correo, u.v_telefono, u.v_identificacion, u.id_tip_identificacion, u.id_estado, e.v_descripcion',
+    'select u.ind_cambiar_contrasena, u.id_usuario, u.v_primer_nombre, u.v_segundo_nombre, u.v_primer_apellido, u.v_segundo_apellido, u.v_nom_completo, u.v_nom_usuario, u.v_correo, u.v_telefono, u.v_identificacion, u.id_tip_identificacion, u.id_estado, e.v_descripcion as estado, coalesce(array_agg(distinct r.v_nom_rol) filter (where r.v_nom_rol is not null), array[]::varchar[]) as roles from "Creditos"."TBL_USUARIOS" u inner join "Creditos"."TBL_ESTADOS" e on e.id_estado = u.id_estado left join "Creditos"."TBL_USUARIO_ROLES" ur on ur.id_usuario = u.id_usuario left join "Creditos"."TBL_ROLES" r on r.id_rol = ur.id_rol where u.id_usuario = $1 group by u.ind_cambiar_contrasena, u.id_usuario, u.v_primer_nombre, u.v_segundo_nombre, u.v_primer_apellido, u.v_segundo_apellido, u.v_nom_completo, u.v_nom_usuario, u.v_correo, u.v_telefono, u.v_identificacion, u.id_tip_identificacion, u.id_estado, e.v_descripcion',
     [userId]
   );
 
@@ -399,7 +411,8 @@ async function mapUserProfile(client: ClientLike, userId: number): Promise<Secur
     phone: user.v_telefono,
     identification: user.v_identificacion,
     roles: user.roles ?? [],
-    permissions
+    permissions,
+    debeCambiarContrasena: Boolean(user.ind_cambiar_contrasena)
   };
 }
 
@@ -470,8 +483,13 @@ export async function listUsers() {
   });
 }
 
-export async function createUser(input: CreateUserInput) {
-  return withClient(async (client) => {
+/**
+ * `temporal` (default): the password was typed by staff, so it is emailed in the welcome and must be changed at first login.
+ * Only the first-run bootstrap, where the admin types their own password, passes false.
+ */
+export async function createUser(input: CreateUserInput, { temporal = true }: { temporal?: boolean } = {}) {
+  await ensureColumnaCambioContrasena();
+  const user = await withClient(async (client) => {
     await ensureRoleApprovalLimitColumn(client);
     const duplicates = await client.query(
       'select 1 from "Creditos"."TBL_USUARIOS" where lower(v_nom_usuario) = lower($1) or lower(v_correo) = lower($2) or v_identificacion = $3 limit 1',
@@ -486,7 +504,7 @@ export async function createUser(input: CreateUserInput) {
     const stateId = await getStateIdOrActive(client, input.idEstado);
 
     const created = await client.query<{ id_usuario: number }>(
-      'insert into "Creditos"."TBL_USUARIOS" (v_primer_nombre, v_segundo_nombre, v_primer_apellido, v_segundo_apellido, v_nom_completo, v_nom_usuario, v_correo, v_telefono, v_identificacion, v_contraseña, fec_creacion, id_estado, id_tip_identificacion) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12) returning id_usuario',
+      'insert into "Creditos"."TBL_USUARIOS" (v_primer_nombre, v_segundo_nombre, v_primer_apellido, v_segundo_apellido, v_nom_completo, v_nom_usuario, v_correo, v_telefono, v_identificacion, v_contraseña, fec_creacion, id_estado, id_tip_identificacion, ind_cambiar_contrasena) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), $11, $12, $13) returning id_usuario',
       [
         normalizeText(input.primerNombre),
         input.segundoNombre?.trim() || null,
@@ -499,7 +517,8 @@ export async function createUser(input: CreateUserInput) {
         normalizeText(input.identificacion),
         passwordHash,
         stateId,
-        input.idTipoIdentificacion
+        input.idTipoIdentificacion,
+        temporal
       ]
     );
 
@@ -509,6 +528,10 @@ export async function createUser(input: CreateUserInput) {
 
     return getCurrentUser(created.rows[0].id_usuario);
   });
+  if (temporal) {
+    await correoBienvenida({ correo: user.email, nombre: user.fullName, usuario: user.username, contrasenaTemporal: input.contrasena, url: urlApp() });
+  }
+  return user;
 }
 
 export async function updateUser(userId: number, input: UpdateUserInput) {
@@ -580,20 +603,32 @@ export async function deleteUser(userId: number) {
   });
 }
 
-export async function changeUserPassword(userId: number, password: string) {
-  return withClient(async (client) => {
-    const hash = await bcrypt.hash(password, 12);
-    const result = await client.query(
-      'update "Creditos"."TBL_USUARIOS" set v_contraseña = $1, fec_actualizacion = now() where id_usuario = $2',
-      [hash, userId]
-    );
+/** Set by an administrator: unless it is their own, the password is temporary and must be changed at the next login. */
+export async function changeUserPassword(userId: number, password: string, temporal = true) {
+  await ensureColumnaCambioContrasena();
+  const result = await pool.query<{ v_correo: string; v_nom_completo: string }>(
+    'update "Creditos"."TBL_USUARIOS" set v_contraseña = $1, ind_cambiar_contrasena = $2, fec_actualizacion = now() where id_usuario = $3 returning v_correo, v_nom_completo',
+    [await bcrypt.hash(password, 12), temporal, userId]
+  );
+  if (!result.rowCount) {
+    throw new SecurityError('Usuario no encontrado', 404);
+  }
+  const u = result.rows[0];
+  await correoContrasenaCambiada({ correo: u.v_correo, nombre: u.v_nom_completo, url: urlApp(), porAdministrador: temporal });
+  return { updated: true };
+}
 
-    if (!result.rowCount) {
-      throw new SecurityError('Usuario no encontrado', 404);
-    }
-
-    return { updated: true };
-  });
+/** The signed-in user replaces their password (also the temporary one at first login): the current one is required. */
+export async function cambiarContrasenaPropia(userId: number, actual: string, nueva: string) {
+  await ensureColumnaCambioContrasena();
+  const r = await pool.query<{ v_contraseña: string }>('select v_contraseña from "Creditos"."TBL_USUARIOS" where id_usuario = $1', [userId]);
+  if (!r.rowCount) throw new SecurityError('Usuario no encontrado', 404);
+  const guardada = r.rows[0].v_contraseña;
+  const coincide = isBcryptHash(guardada) ? await bcrypt.compare(actual, guardada) : guardada === actual;
+  // 400, not 401: the session is fine, the typed password is not.
+  if (!coincide) throw new SecurityError('La contraseña actual no es correcta', 400);
+  if (actual === nueva) throw new SecurityError('La nueva contraseña debe ser diferente a la actual', 400);
+  return changeUserPassword(userId, nueva, false);
 }
 
 export async function replaceUserRoles(userId: number, roleIds: number[]) {

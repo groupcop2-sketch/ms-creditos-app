@@ -27,7 +27,8 @@ import {
   SecurityError,
   updatePermission,
   updateRole,
-  updateUser
+  updateUser,
+  cambiarContrasenaPropia
 } from './security.service.js';
 import { esVendedor, soloRolesVendedor, type JwtUserPayload } from '../../types/auth.js';
 import { empresaDeUsuario } from '../pagadurias/usuarios-empresa.js';
@@ -164,10 +165,11 @@ export async function securityRoutes(app: FastifyInstance) {
     }
 
     const catalog = await ensureSecurityCatalog();
+    // The first admin types their own password: no temporary password, no welcome email.
     const user = await createUser({
       ...conNombre(body),
       roleIds: [catalog.adminRoleId]
-    });
+    }, { temporal: false });
 
     const token = await reply.jwtSign({
       sub: String(user.id),
@@ -233,8 +235,14 @@ export async function securityRoutes(app: FastifyInstance) {
   app.patch('/usuarios/:id/contrasena', { preHandler: [app.authenticate, requirePermission('usuarios:change-password')] }, async (request) => {
     const body = parseBody(passwordSchema, request.body);
     const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
-    await assertGestionSuperAdmin((request.user as JwtUserPayload | undefined)?.permissions, { userId: params.id });
-    return changeUserPassword(params.id, body.contrasena);
+    const user = request.user as JwtUserPayload;
+    await assertGestionSuperAdmin(user.permissions, { userId: params.id });
+    return changeUserPassword(params.id, body.contrasena, params.id !== Number(user.sub));
+  });
+
+  app.post('/auth/cambiar-contrasena', { preHandler: [app.authenticate] }, async (request) => {
+    const body = parseBody(z.object({ actual: z.string().min(1), nueva: z.string().min(8, 'La nueva contraseña debe tener mínimo 8 caracteres') }), request.body);
+    return cambiarContrasenaPropia(Number((request.user as JwtUserPayload).sub), body.actual, body.nueva);
   });
 
   app.put('/usuarios/:id/roles', { preHandler: [app.authenticate, requirePermission('usuarios:assign-roles')] }, async (request) => {

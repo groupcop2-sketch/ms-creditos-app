@@ -25,4 +25,6 @@ export interface SecurityUserProfile {
   identification: string;
   roles: string[];
   permissions: string[];
+  /** Logged in with a temporary password: the apps ask for a new one before anything else. */
+  debeCambiarContrasena: boolean;
 }
