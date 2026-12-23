@@ -1500,7 +1500,9 @@ async function contextoCalculo(client: ClientLike, productoId: number) {
   const iva = necesitaIva ? await getParametroFinanciero(client, 'IVA', new Date(), false) : 0;
   if (smlmv === null || iva === null) throw new SecurityError('Falta configurar un parametro financiero vigente requerido por el producto (SMLMV o IVA)', 400);
   // Every calculation uses this month's rate, even before the monthly job rewrites the product.
-  const { tasaMensual: interesMes } = await interesCorrienteDelMes(undefined, client);
+  // Flat total interest products (MTB line) keep their own rates, as in aplicarInteresCorrienteAProductos.
+  const interesPlano = result.rows.some(row => row.formula_codigo === 'INTERES_TOTAL_CREDITO');
+  const interesMes = interesPlano ? null : (await interesCorrienteDelMes(undefined, client)).tasaMensual;
   const rows = interesMes === null ? result.rows : result.rows.map(row => normalizeKey(row.nombre).includes('INTERES CORRIENTE')
     && (row.modo_calculo ?? 'PORCENTAJE') === 'PORCENTAJE' ? { ...row, porcentaje: interesMes } : row);
   return { rows, smlmv, iva, interesMes };

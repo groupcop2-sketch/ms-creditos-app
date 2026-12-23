@@ -61,6 +61,13 @@ try {
   const p2 = (await run(`select coalesce(monto_minimo, 1000000)::float as monto, coalesce(plazo_minimo, 12) as plazo from "Creditos"."TBL_PRODUCTOS_CREDITO" where id_producto_credito = 2`)).rows[0];
   const sim = await simularCredito({ idProductoCredito: 2, montoSolicitado: p2.monto, plazo: p2.plazo });
   assert.equal(sim.resumen.tasaMensual, 1.8, 'el simulador usa el interés del mes');
+  // MTB (flat total interest) keeps its own setup: same result with or without this month's rate.
+  const p11 = (await run(`select coalesce(monto_minimo, 1000000)::float as monto, coalesce(plazo_minimo, 12) as plazo from "Creditos"."TBL_PRODUCTOS_CREDITO" where id_producto_credito = 11`)).rows[0];
+  const simMtb = () => simularCredito({ idProductoCredito: 11, montoSolicitado: p11.monto, plazo: p11.plazo });
+  const mtb = await simMtb();
+  await run(`update "Creditos"."TBL_TASAS_REFERENCIA" set tasa_mensual = 2.16249 where ${filaUsura}`);
+  assert.deepEqual((await simMtb()).resumen, mtb.resumen, 'MTB no depende del interés del mes');
+  await run(`update "Creditos"."TBL_TASAS_REFERENCIA" set tasa_mensual = 1.8 where ${filaUsura}`);
   await aplicarInteresCorrienteAProductos();
   await run(`update "Creditos"."TBL_TASAS_REFERENCIA" set tasa_mensual = 2.16249 where ${filaUsura}`);
   await aplicarInteresCorrienteAProductos();
