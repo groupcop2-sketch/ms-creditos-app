@@ -19,6 +19,7 @@ import {
 } from '../storage/s3.service.js';
 import { getConfigPlataforma, getLogo } from '../plataforma/plataforma.service.js';
 import { aplicarFianza, montoMaximoPrestamo, type FianzaElegida } from './propuesta-condiciones.js';
+import { interesCorrienteDelMes } from '../productos-creditos/configuracion-financiera.service.js';
 import { construirCertificadoPdf, evaluarCertificados, nombreArchivoCertificado, type TipoCertificado } from './certificados.js';
 
 interface CatalogRow {
@@ -1498,11 +1499,17 @@ async function contextoCalculo(client: ClientLike, productoId: number) {
   const smlmv = necesitaSmlmv ? (await getParametroFinanciero(client, 'SMLMV', new Date(), false) ?? await getParametroFinanciero(client, 'SMMLV', new Date(), false)) : 0;
   const iva = necesitaIva ? await getParametroFinanciero(client, 'IVA', new Date(), false) : 0;
   if (smlmv === null || iva === null) throw new SecurityError('Falta configurar un parametro financiero vigente requerido por el producto (SMLMV o IVA)', 400);
-  return { rows: result.rows, smlmv, iva };
+  // Every calculation uses this month's rate, even before the monthly job rewrites the product.
+  const { tasaMensual: interesMes } = await interesCorrienteDelMes(undefined, client);
+  const rows = interesMes === null ? result.rows : result.rows.map(row => normalizeKey(row.nombre).includes('INTERES CORRIENTE')
+    && (row.modo_calculo ?? 'PORCENTAJE') === 'PORCENTAJE' ? { ...row, porcentaje: interesMes } : row);
+  return { rows, smlmv, iva, interesMes };
 }
 
 function calcularConContexto(ctx: Awaited<ReturnType<typeof contextoCalculo>>, monto: number, plazo: number, tasaAprobada?: number | null, fianza?: FianzaElegida | null) {
-  try { return calcularProducto(monto, plazo, aplicarFianza(ctx.rows, fianza), ctx.smlmv, ctx.iva, tasaAprobada); }
+  // An approved rate never goes above this month's rate.
+  const tasa = tasaAprobada != null && ctx.interesMes !== null ? Math.min(tasaAprobada, ctx.interesMes) : tasaAprobada;
+  try { return calcularProducto(monto, plazo, aplicarFianza(ctx.rows, fianza), ctx.smlmv, ctx.iva, tasa); }
   catch (error) { throw new SecurityError(error instanceof Error ? error.message : 'Configuracion del producto invalida', 400); }
 }
 

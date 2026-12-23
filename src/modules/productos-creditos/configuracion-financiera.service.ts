@@ -434,20 +434,26 @@ async function ensureTasasCincoDecimales() {
 }
 
 const INTERES_CORRIENTE_MAXIMO = 2;
+const hoyBogota = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
 
-/**
- * Sets INTERES CORRIENTE of every product to 2% monthly, or to this month's usury rate (monthly, base 360) when it is lower.
- * Products with a flat total interest (MTB) keep theirs: their formula does not use this rate.
- */
-export async function aplicarInteresCorrienteAProductos(hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' })) {
+/** This month's INTERES CORRIENTE: 2% monthly, or the usury rate (monthly, base 360) when it is lower. Null while the month's usury rate is not loaded. */
+export async function interesCorrienteDelMes(hoy = hoyBogota(), client: Pick<ClientLike, 'query'> = pool) {
   const ano = Number(hoy.slice(0, 4));
   const mes = MONTH_NAMES[Number(hoy.slice(5, 7)) - 1];
-  const tasa = await pool.query<{ tasa_mensual: string }>(
+  const tasa = await client.query<{ tasa_mensual: string }>(
     `select tasa_mensual from "Creditos"."TBL_TASAS_REFERENCIA" where tipo_tasa = 'USURA' and base = 360 and mes = $1 and ano = $2`, [mes, ano]);
-  if (!tasa.rows[0]) return { mes, ano, tasaMensual: null, productos: [] };
+  const tasaMensual = tasa.rows[0] ? Math.min(INTERES_CORRIENTE_MAXIMO, Number(tasa.rows[0].tasa_mensual)) : null;
+  return { mes, ano, tasaMensual };
+}
 
-  // Policy: 2% monthly, unless this month's usury rate is lower.
-  const tasaMensual = Math.min(INTERES_CORRIENTE_MAXIMO, Number(tasa.rows[0].tasa_mensual));
+/**
+ * Sets INTERES CORRIENTE of every product to this month's rate (interesCorrienteDelMes).
+ * Products with a flat total interest (MTB) keep theirs: their formula does not use this rate.
+ */
+export async function aplicarInteresCorrienteAProductos(hoy = hoyBogota()) {
+  const { mes, ano, tasaMensual } = await interesCorrienteDelMes(hoy);
+  if (tasaMensual === null) return { mes, ano, tasaMensual: null, productos: [] };
+
   const cambios = await pool.query<{ id: number; nombre: string; anterior: string | null }>(
     `with previo as (
        select a.id_producto_atributo, a.porcentaje, p.id_producto_credito, p.nombre

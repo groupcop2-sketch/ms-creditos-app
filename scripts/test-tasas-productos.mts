@@ -54,6 +54,14 @@ try {
   await run(`update "Creditos"."TBL_TASAS_REFERENCIA" set tasa_mensual = 1.8 where ${filaUsura}`);
   assert.equal((await aplicarInteresCorrienteAProductos()).tasaMensual, 1.8);
   await interesEs(1.8);
+
+  // The simulator and the approval use this month's rate even if the product still has an old one.
+  const { simularCredito } = await import('../src/modules/creditos/creditos.service.ts');
+  await run(`update "Creditos"."TBL_PRODUCTO_CREDITO_ATRIBUTOS" set porcentaje = 5 where id_producto_credito = 2 and nombre = 'INTERES CORRIENTE'`);
+  const p2 = (await run(`select coalesce(monto_minimo, 1000000)::float as monto, coalesce(plazo_minimo, 12) as plazo from "Creditos"."TBL_PRODUCTOS_CREDITO" where id_producto_credito = 2`)).rows[0];
+  const sim = await simularCredito({ idProductoCredito: 2, montoSolicitado: p2.monto, plazo: p2.plazo });
+  assert.equal(sim.resumen.tasaMensual, 1.8, 'el simulador usa el interés del mes');
+  await aplicarInteresCorrienteAProductos();
   await run(`update "Creditos"."TBL_TASAS_REFERENCIA" set tasa_mensual = 2.16249 where ${filaUsura}`);
   await aplicarInteresCorrienteAProductos();
   const despues = await atributos();
