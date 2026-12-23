@@ -433,8 +433,10 @@ async function ensureTasasCincoDecimales() {
   }
 }
 
+const INTERES_CORRIENTE_MAXIMO = 2;
+
 /**
- * Sets INTERES CORRIENTE of every product to this month's usury rate (monthly equivalent, base 360).
+ * Sets INTERES CORRIENTE of every product to 2% monthly, or to this month's usury rate (monthly, base 360) when it is lower.
  * Products with a flat total interest (MTB) keep theirs: their formula does not use this rate.
  */
 export async function aplicarInteresCorrienteAProductos(hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' })) {
@@ -444,7 +446,8 @@ export async function aplicarInteresCorrienteAProductos(hoy = new Date().toLocal
     `select tasa_mensual from "Creditos"."TBL_TASAS_REFERENCIA" where tipo_tasa = 'USURA' and base = 360 and mes = $1 and ano = $2`, [mes, ano]);
   if (!tasa.rows[0]) return { mes, ano, tasaMensual: null, productos: [] };
 
-  const tasaMensual = Number(tasa.rows[0].tasa_mensual);
+  // Policy: 2% monthly, unless this month's usury rate is lower.
+  const tasaMensual = Math.min(INTERES_CORRIENTE_MAXIMO, Number(tasa.rows[0].tasa_mensual));
   const cambios = await pool.query<{ id: number; nombre: string; anterior: string | null }>(
     `with previo as (
        select a.id_producto_atributo, a.porcentaje, p.id_producto_credito, p.nombre

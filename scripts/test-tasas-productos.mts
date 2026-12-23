@@ -39,13 +39,24 @@ try {
 
   const res = await cron('Bearer secreto-de-prueba');
   assert.equal(res.statusCode, 200, res.body);
-  assert.equal(res.json().interesCorriente.tasaMensual, 2.16249);
-  const despues = await atributos();
-  despues.forEach((d: any, i: number) => {
+  // Usury 2.16249% is above 2%: products take 2%.
+  assert.equal(res.json().interesCorriente.tasaMensual, 2);
+  const interesEs = async (tasa: number) => (await atributos()).forEach((d: any, i: number) => {
     const esInteres = /inter[eé]s corriente/i.test(d.nombre) && d.p !== 11;
-    assert.equal(d.v, esInteres ? 2.16249 : (antes[i] as any).v, `producto ${d.p}: ${d.nombre}`);
+    assert.equal(d.v, esInteres ? tasa : (antes[i] as any).v, `producto ${d.p}: ${d.nombre}`);
   });
+  await interesEs(2);
   assert.equal((await aplicarInteresCorrienteAProductos()).productos.length, 0, 'repetir no cambia nada');
+
+  // Usury below 2%: products take the usury rate.
+  const MESES = ['ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'];
+  const filaUsura = `tipo_tasa = 'USURA' and base = 360 and ano = ${Number(hoy.slice(0, 4))} and upper(mes) = '${MESES[Number(hoy.slice(5, 7)) - 1]}'`;
+  await run(`update "Creditos"."TBL_TASAS_REFERENCIA" set tasa_mensual = 1.8 where ${filaUsura}`);
+  assert.equal((await aplicarInteresCorrienteAProductos()).tasaMensual, 1.8);
+  await interesEs(1.8);
+  await run(`update "Creditos"."TBL_TASAS_REFERENCIA" set tasa_mensual = 2.16249 where ${filaUsura}`);
+  await aplicarInteresCorrienteAProductos();
+  const despues = await atributos();
 
   // The credit tables keep the 5 decimals.
   const escala = await run(`select distinct numeric_scale as s from information_schema.columns where table_schema = 'Creditos' and (table_name, column_name) in
@@ -59,6 +70,9 @@ try {
   await assert.rejects(sincronizarTasasDesdeDatosGovCo('https://otro-sitio.com/tasas.json'), /datos\.gov\.co/);
   await app.close();
   console.log('OK tasas -> productos');
+} catch (error) {
+  console.error(error);
+  process.exitCode = 1;
 } finally {
   await tx.query('rollback');
   tx.release();

@@ -64,7 +64,8 @@ const formatoSchema = z.object({
 });
 
 export async function configuracionFinancieraRoutes(app: FastifyInstance) {
-  protegerRutas(app, 'productos-creditos:create');
+  // The monthly job checks CRON_SECRET itself: it has no user session.
+  protegerRutas(app, 'productos-creditos:create', ['/tasas/actualizacion-mensual']);
   // Rates set the interest of the products: writing them needs a session with permission.
   const puedeEditarTasas = { preHandler: [app.authenticate, requirePermission('productos-creditos:create')] };
 
