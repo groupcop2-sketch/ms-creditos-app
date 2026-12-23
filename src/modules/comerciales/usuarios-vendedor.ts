@@ -98,6 +98,10 @@ export async function permisosRolVendedor() {
   return r.rows.map((x) => x.permiso);
 }
 
+/** Seller's earning on a credit: the configured % of the total credit value, or a fixed amount per credit. */
+export const gananciaVendedor = (c: { tipo: string; valor: number }, valorCredito: number) =>
+  Math.round((c.tipo === 'PORCENTAJE' ? valorCredito * c.valor / 100 : c.valor) * 100) / 100;
+
 const GRUPOS: Array<[EstadoGrupo, string]> = [
   ['PROCESO', 'En proceso'], ['APROBADA', 'Aprobados'], ['DESEMBOLSADA', 'Desembolsados'], ['PAGADA', 'Pagados'], ['RECHAZADA', 'Rechazados']
 ];
@@ -110,9 +114,9 @@ export async function creditosDeVendedor(usuarioId: number) {
   if (!vendedor.activo) throw new SecurityError('Tu acceso de vendedor está inactivo. Comunícate con la financiera.', 403);
   const r = await pool.query<{
     id_credito: number; consecutivo: string; cliente: string; identificacion: string; empresa: string | null; producto: string; monto: string; plazo: number;
-    fecha: Date; estado: string | null; etapa: string | null; aprobadas: number; total: number;
+    fecha: Date; estado: string | null; etapa: string | null; aprobadas: number; total: number; valor_credito: string | null;
   }>(
-    `select c.id_credito, c.consecutivo, c.v_nombre_cliente as cliente, c.v_identificacion_cliente as identificacion, em.v_razon_social as empresa, p.nombre as producto,
+    `select c.v_valor_credito as valor_credito, c.id_credito, c.consecutivo, c.v_nombre_cliente as cliente, c.v_identificacion_cliente as identificacion, em.v_razon_social as empresa, p.nombre as producto,
        c.val_monto_solicitado as monto, c.num_plazo as plazo, c.fec_radicacion as fecha, c.v_estado_solicitud as estado, et.etapa, et.aprobadas, et.total
      from "Creditos"."TBL_CREDITOS" c
      inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
@@ -126,17 +130,24 @@ export async function creditosDeVendedor(usuarioId: number) {
      ) et
      where c.id_comercial = $1
      order by c.fec_radicacion desc, c.id_credito desc`, [vendedor.id]);
+  const com = (await pool.query<{ tipo: string | null; valor: string | null }>(
+    'select tipo_comision as tipo, valor_comision as valor from "Creditos"."TBL_COMERCIALES" where id_comercial = $1', [vendedor.id])).rows[0];
+  const comision = { tipo: com?.tipo ?? 'PORCENTAJE', valor: Number(com?.valor ?? 0) };
   const creditos = r.rows.map((c) => {
     const estado = estadoSolicitudDe(c.estado);
+    const valorCredito = Number(c.valor_credito ?? c.monto);
     return {
       id: c.id_credito, consecutivo: c.consecutivo, cliente: c.cliente, identificacion: c.identificacion, empresa: c.empresa, producto: c.producto,
-      monto: Number(c.monto), plazo: c.plazo, fecha: c.fecha, ...estado,
+      monto: Number(c.monto), plazo: c.plazo, fecha: c.fecha, ...estado, valorCredito, ganancia: gananciaVendedor(comision, valorCredito),
       // Stages only matter while the credit is still moving.
       etapa: estado.estadoGrupo === 'PROCESO' && c.etapa ? { nombre: c.etapa, aprobadas: c.aprobadas, total: c.total } : null
     };
   });
+  const suma = (grupos: EstadoGrupo[]) => Math.round(creditos.filter((c) => grupos.includes(c.estadoGrupo)).reduce((s, c) => s + c.ganancia, 0) * 100) / 100;
   return {
     vendedor: vendedor.nombre, creditos,
+    // Earned once the money is out; in process and approved are still to be earned; rejected earn nothing.
+    ganancias: { ...comision, ganada: suma(['DESEMBOLSADA', 'PAGADA']), porGanar: suma(['PROCESO', 'APROBADA']) },
     grupos: GRUPOS.map(([grupo, nombre]) => ({ grupo, nombre, total: creditos.filter((c) => c.estadoGrupo === grupo).length }))
   };
 }

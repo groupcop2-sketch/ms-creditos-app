@@ -4,6 +4,11 @@ import assert from 'node:assert/strict';
 delete process.env.SMTP_HOST;
 
 const { pool } = await import('../src/lib/db.ts');
+// Earnings: % of the total credit value, or a fixed amount per credit.
+const { gananciaVendedor } = await import('../src/modules/comerciales/usuarios-vendedor.ts');
+assert.equal(gananciaVendedor({ tipo: 'PORCENTAJE', valor: 1.5 }, 14_817_019.56), 222_255.29);
+assert.equal(gananciaVendedor({ tipo: 'VALOR', valor: 50_000 }, 14_817_019.56), 50_000);
+assert.equal(gananciaVendedor({ tipo: 'PORCENTAJE', valor: 0 }, 1_000_000), 0);
 const { conciliar, parseArchivo } = await import('../src/modules/recaudo/recaudo.logic.ts');
 
 // Excel text (';') against a template configured with another separator.
@@ -85,7 +90,7 @@ try {
   assert.equal(vista.creditos.length, otro.n);
   assert.equal(vista.grupos.reduce((s: number, g: any) => s + g.total, 0), otro.n);
   assert.ok(vista.creditos.every((c: any) => c.etapa === null || (c.estadoGrupo === 'PROCESO' && c.etapa.nombre && c.etapa.aprobadas <= c.etapa.total)));
-  assert.deepEqual(Object.keys(vista.creditos[0]).sort(), ['cliente', 'consecutivo', 'empresa', 'estadoGrupo', 'estadoTexto', 'etapa', 'fecha', 'id', 'identificacion', 'monto', 'plazo', 'producto'], 'no debe salir ningún otro dato');
+  assert.deepEqual(Object.keys(vista.creditos[0]).sort(), ['cliente', 'consecutivo', 'empresa', 'estadoGrupo', 'estadoTexto', 'etapa', 'fecha', 'ganancia', 'id', 'identificacion', 'monto', 'plazo', 'producto', 'valorCredito'], 'no debe salir ningún otro dato');
   console.log('ejemplo:', vista.grupos.map((g: any) => `${g.nombre} ${g.total}`).join(', '), '| etapas:', [...new Set(vista.creditos.map((c: any) => c.etapa?.nombre).filter(Boolean))].join(', '));
 
   // Simulator: allowed by the menu permission of the role, with every figure the administrator gets, and nothing else.
