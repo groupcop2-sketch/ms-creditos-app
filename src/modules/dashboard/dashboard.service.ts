@@ -110,6 +110,110 @@ async function ensureOperationalDashboardTables() {
   `);
 }
 
+/** Share a of b in %, two decimals; 0 when there is no base. */
+export const pct = (a: number, b: number) => (b > 0 ? Math.round((a / b) * 10000) / 100 : 0);
+
+/** Traffic light against a target: BUENO within `bueno`, ALERTA within `alerta`, else CRITICO. */
+export const nivel = (v: number, bueno: number, alerta: number, mayorEsMejor = false) =>
+  (mayorEsMejor ? v >= bueno : v <= bueno) ? 'BUENO' : (mayorEsMejor ? v >= alerta : v <= alerta) ? 'ALERTA' : 'CRITICO';
+
+// Targets for consumer/payroll lending, in %: ICV under 5, >90 days under 3, collect 95+ of what fell due, no employer over 30.
+export const METAS = { icv: 5, icv90: 3, eficienciaRecaudo: 95, concentracion: 30 };
+
+/**
+ * Financial KPIs. Stocks (portfolio, mora) are as of today; flows (placement, collection,
+ * approval) use the period, or all history when no dates are given (same as the cards above).
+ * Portfolio = capital still owed on disbursed credits; mora buckets go by the credit's oldest overdue day.
+ */
+async function indicadoresFinancieros(params: (string | null)[], L: (col: string) => string, lineas: number[] | null) {
+  const desde = `coalesce($1::date, '1900-01-01'::date)`;
+  const hasta = `coalesce($2::date, current_date)`;
+  const [cartera, colocacion, aprobacion, recaudo, concentracion, capital] = await Promise.all([
+    pool.query(
+      `with x as (
+         select q.id_credito, max(q.dias_mora) mora, sum(greatest(q.capital - q.capital_pagado, 0)) cap
+         from "Creditos"."TBL_CREDITO_CUOTAS" q
+         inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = q.id_credito
+         where q.estado <> 'PAGADA' and c.v_estado_solicitud = 'DESEMBOLSADO' and ${L('q.id_credito')}
+         group by q.id_credito)
+       select coalesce(sum(cap), 0)::numeric cartera, count(*)::int creditos,
+         coalesce(sum(cap) filter (where mora > 0), 0)::numeric mora1,
+         coalesce(sum(cap) filter (where mora > 30), 0)::numeric mora30,
+         coalesce(sum(cap) filter (where mora > 90), 0)::numeric mora90,
+         count(*) filter (where mora > 30)::int creditos30
+       from x`
+    ),
+    pool.query(
+      `select count(*)::int n, coalesce(sum(d.valor_desembolso), 0)::numeric valor,
+         coalesce(avg(c.num_plazo), 0)::numeric plazo,
+         coalesce(sum(c.val_tasa * d.valor_desembolso) / nullif(sum(d.valor_desembolso), 0), 0)::numeric tasa,
+         coalesce(avg(d.fecha_desembolso::date - c.fec_radicacion::date), 0)::numeric dias
+       from "Creditos"."TBL_CREDITO_DESEMBOLSOS" d
+       inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = d.id_credito
+       where d.estado_desembolso <> 'ANULADO' and ${L('d.id_credito')}
+         and d.fecha_desembolso between ${desde} and ${hasta}`,
+      params
+    ),
+    pool.query(
+      `select count(*) filter (where v_estado_solicitud in ('APROBADO', 'DESEMBOLSADO', 'PAGADO'))::int aprobados,
+         count(*) filter (where v_estado_solicitud = 'RECHAZADO')::int rechazados
+       from "Creditos"."TBL_CREDITOS" c
+       where ${L('c.id_credito')} and c.fec_radicacion::date between ${desde} and ${hasta}`,
+      params
+    ),
+    pool.query(
+      `select coalesce(sum(q.valor_cuota), 0)::numeric esperado, coalesce(sum(least(q.valor_pagado, q.valor_cuota)), 0)::numeric pagado
+       from "Creditos"."TBL_CREDITO_CUOTAS" q
+       inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = q.id_credito
+       where c.v_estado_solicitud in ('DESEMBOLSADO', 'PAGADO') and ${L('q.id_credito')}
+         and q.fecha_vencimiento between ${desde} and least(${hasta}, current_date)`,
+      params
+    ),
+    pool.query(
+      `select coalesce(e.v_razon_social, 'Sin empresa') nombre, sum(greatest(q.capital - q.capital_pagado, 0))::numeric cap
+       from "Creditos"."TBL_CREDITO_CUOTAS" q
+       inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = q.id_credito
+       left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
+       where q.estado <> 'PAGADA' and c.v_estado_solicitud = 'DESEMBOLSADO' and ${L('q.id_credito')}
+       group by 1 order by 2 desc limit 1`
+    ),
+    pool.query(`select coalesce(sum(val_monto), 0)::numeric capital from "Creditos"."TBL_INVERSIONES" where ${inversionistaEnLineaSql(lineas, 'id_inversionista')}`)
+  ]);
+  const k = cartera.rows[0], col = colocacion.rows[0], ap = aprobacion.rows[0], rc = recaudo.rows[0];
+  const total = Number(k.cartera);
+  const top = concentracion.rows[0];
+  return {
+    carteraBruta: total,
+    creditosActivos: k.creditos,
+    carteraMora1: Number(k.mora1),
+    carteraMora30: Number(k.mora30),
+    carteraMora90: Number(k.mora90),
+    creditosMora30: k.creditos30,
+    indiceMora: pct(Number(k.mora1), total),
+    icv: pct(Number(k.mora30), total),
+    icv90: pct(Number(k.mora90), total),
+    colocacion: { cantidad: col.n, valor: Number(col.valor), ticketPromedio: col.n ? Math.round(Number(col.valor) / col.n) : 0,
+      plazoPromedio: Math.round(Number(col.plazo) * 10) / 10, tasaPromedio: Math.round(Number(col.tasa) * 100) / 100,
+      diasRadicacionDesembolso: Math.round(Number(col.dias) * 10) / 10 },
+    tasaAprobacion: pct(ap.aprobados, ap.aprobados + ap.rechazados),
+    aprobados: ap.aprobados,
+    rechazados: ap.rechazados,
+    recaudoEsperado: Number(rc.esperado),
+    recaudoCumplido: Number(rc.pagado),
+    eficienciaRecaudo: pct(Number(rc.pagado), Number(rc.esperado)),
+    concentracion: top ? { nombre: top.nombre, participacion: pct(Number(top.cap), total) } : null,
+    // shortcut: capital is all investments ever registered (no withdrawals table), revisit if withdrawals get tracked.
+    usoCapital: pct(total, Number(capital.rows[0].capital)),
+    niveles: {
+      icv: nivel(pct(Number(k.mora30), total), METAS.icv, 10),
+      icv90: nivel(pct(Number(k.mora90), total), METAS.icv90, 6),
+      eficienciaRecaudo: Number(rc.esperado) > 0 ? nivel(pct(Number(rc.pagado), Number(rc.esperado)), METAS.eficienciaRecaudo, 85, true) : null,
+      concentracion: top ? nivel(pct(Number(top.cap), total), METAS.concentracion, 50) : null
+    },
+    metas: METAS
+  };
+}
+
 export async function getDashboardGerencial(filters: DashboardFilters, lineas: number[] | null = null) {
   await ensureLineasNegocio();
   const L = (col: string) => enLineaSql(lineas, col);
@@ -119,6 +223,7 @@ export async function getDashboardGerencial(filters: DashboardFilters, lineas: n
   const creditFilter = `($1::date is null or c.fec_radicacion::date >= $1::date)
     and ($2::date is null or c.fec_radicacion::date <= $2::date)
     and ${L('c.id_credito')}`;
+  const sinRechazados = `coalesce(c.v_estado_solicitud, '') not in ('RECHAZADO', 'CANCELADO')`;
 
   const [indicators, investors, states, monthly, companies, products, carteraResumen, vencida, proximos, recaudoMensual, carteraEmpresas, carteraProductos, carteraSocios, desembolsos, comitePendiente, liquidacionesPendientes, documentosPendientes, moraEdades, pendientesRol, recaudoPagaduria] = await Promise.all([
     pool.query<{
@@ -128,10 +233,15 @@ export async function getDashboardGerencial(filters: DashboardFilters, lineas: n
       recaudo: string;
       cuota_promedio: string;
     }>(
+      // Rejected/cancelled requests are not placement; balance is capital still owed on disbursed credits; collection is real payments.
       `select count(*)::int as solicitudes,
-        coalesce(sum(c.val_monto_solicitado), 0)::numeric as monto_solicitado,
-        coalesce(sum(c.v_valor_pendiente), 0)::numeric as saldo_cartera,
-        coalesce(sum(greatest(c.v_valor_credito - c.v_valor_pendiente, 0)), 0)::numeric as recaudo,
+        coalesce(sum(c.val_monto_solicitado) filter (where coalesce(c.v_estado_solicitud, '') not in ('RECHAZADO', 'CANCELADO')), 0)::numeric as monto_solicitado,
+        (select coalesce(sum(greatest(q.capital - q.capital_pagado, 0)), 0) from "Creditos"."TBL_CREDITO_CUOTAS" q
+          inner join "Creditos"."TBL_CREDITOS" cc on cc.id_credito = q.id_credito
+          where q.estado <> 'PAGADA' and cc.v_estado_solicitud = 'DESEMBOLSADO' and ${L('q.id_credito')})::numeric as saldo_cartera,
+        (select coalesce(sum(p.valor_pago - p.saldo_favor), 0) from "Creditos"."TBL_CREDITO_PAGOS" p
+          where p.estado_pago <> 'REVERSADO' and ${L('p.id_credito')}
+            and ($1::date is null or p.fecha_pago >= $1::date) and ($2::date is null or p.fecha_pago <= $2::date))::numeric as recaudo,
         coalesce(avg(c.val_cuota_estimada), 0)::numeric as cuota_promedio
        from "Creditos"."TBL_CREDITOS" c where ${creditFilter}`,
       params
@@ -152,11 +262,14 @@ export async function getDashboardGerencial(filters: DashboardFilters, lineas: n
       params
     ),
     pool.query<{ periodo: string; cantidad: string; monto: string }>(
-      `select to_char(date_trunc('month', c.fec_radicacion), 'YYYY-MM') as periodo,
-        count(*)::int as cantidad, coalesce(sum(c.val_monto_solicitado), 0)::numeric as monto
-       from "Creditos"."TBL_CREDITOS" c where ${creditFilter}
-       group by date_trunc('month', c.fec_radicacion)
-       order by date_trunc('month', c.fec_radicacion)`,
+      // Placement = money actually disbursed per month, not requested amounts (those include rejections).
+      `select to_char(date_trunc('month', d.fecha_desembolso), 'YYYY-MM') as periodo,
+        count(*)::int as cantidad, coalesce(sum(d.valor_desembolso), 0)::numeric as monto
+       from "Creditos"."TBL_CREDITO_DESEMBOLSOS" d
+       where d.estado_desembolso <> 'ANULADO' and ${L('d.id_credito')}
+         and ($1::date is null or d.fecha_desembolso >= $1::date) and ($2::date is null or d.fecha_desembolso <= $2::date)
+       group by date_trunc('month', d.fecha_desembolso)
+       order by date_trunc('month', d.fecha_desembolso)`,
       params
     ),
     pool.query<{ empresa: string; cantidad: string; monto: string }>(
@@ -164,7 +277,7 @@ export async function getDashboardGerencial(filters: DashboardFilters, lineas: n
         count(*)::int as cantidad, coalesce(sum(c.val_monto_solicitado), 0)::numeric as monto
        from "Creditos"."TBL_CREDITOS" c
        left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
-       where ${creditFilter}
+       where ${creditFilter} and ${sinRechazados}
        group by coalesce(e.v_razon_social, 'Sin empresa')
        order by monto desc limit 8`,
       params
@@ -174,7 +287,7 @@ export async function getDashboardGerencial(filters: DashboardFilters, lineas: n
         coalesce(sum(c.val_monto_solicitado), 0)::numeric as monto
        from "Creditos"."TBL_CREDITOS" c
        inner join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
-       where ${creditFilter}
+       where ${creditFilter} and ${sinRechazados}
        group by p.nombre order by monto desc limit 6`,
       params
     ),
@@ -194,10 +307,10 @@ export async function getDashboardGerencial(filters: DashboardFilters, lineas: n
           where q.estado <> 'PAGADA' and ${L('q.id_credito')} and q.fecha_vencimiento between current_date and current_date + interval '15 days'), 0)::numeric as proximos_vencimientos,
         coalesce((select sum(p.valor_pago - p.saldo_favor)
           from "Creditos"."TBL_CREDITO_PAGOS" p
-          where p.fecha_pago = current_date and ${L('p.id_credito')}), 0)::numeric as recaudo_hoy,
+          where p.fecha_pago = current_date and p.estado_pago <> 'REVERSADO' and ${L('p.id_credito')}), 0)::numeric as recaudo_hoy,
         coalesce((select sum(p.valor_pago - p.saldo_favor)
           from "Creditos"."TBL_CREDITO_PAGOS" p
-          where ${L('p.id_credito')} and date_trunc('month', p.fecha_pago::timestamp) = date_trunc('month', current_date::timestamp)), 0)::numeric as recaudo_mes,
+          where p.estado_pago <> 'REVERSADO' and ${L('p.id_credito')} and date_trunc('month', p.fecha_pago::timestamp) = date_trunc('month', current_date::timestamp)), 0)::numeric as recaudo_mes,
         coalesce((select sum(p.saldo_favor) from "Creditos"."TBL_CREDITO_PAGOS" p where ${L('p.id_credito')}), 0)::numeric as saldo_favor`
     ),
     pool.query<{ credito: string; cliente: string; empresa: string; fecha_vencimiento: string; dias_mora: number; saldo: string }>(
@@ -294,7 +407,8 @@ export async function getDashboardGerencial(filters: DashboardFilters, lineas: n
     pool.query<{ cantidad: string }>(
       `select count(*)::int as cantidad
        from "Creditos"."TBL_CREDITO_DOCUMENTOS"
-       where estado_documento not in ('APROBADO', 'VALIDADO') and ${L('id_credito')}`
+       where estado_documento not in ('APROBADO', 'VALIDADO') and ${L('id_credito')}
+         and id_credito in (select id_credito from "Creditos"."TBL_CREDITOS" where coalesce(v_estado_solicitud, '') not in ('RECHAZADO', 'CANCELADO', 'PAGADO'))`
     ).catch(() => ({ rows: [{ cantidad: '0' }] })),
     pool.query<{ rango: string; cantidad: string; saldo: string }>(
       `select case
@@ -389,7 +503,8 @@ export async function getDashboardGerencial(filters: DashboardFilters, lineas: n
     moraEdades: moraEdades.rows.map((item) => ({ rango: item.rango, cantidad: Number(item.cantidad), saldo: Number(item.saldo) })),
     pendientesRol: pendientesRol.rows.map((item) => ({ rol: item.rol, cantidad: Number(item.cantidad), valor: Number(item.valor) })),
     recaudoPagaduria: recaudoPagaduria.rows.map((item) => ({ nombre: item.nombre, valor: Number(item.valor), pagos: Number(item.pagos) })),
-    alertas
+    alertas,
+    financieros: await indicadoresFinancieros(params, L, lineas)
   };
 }
 
