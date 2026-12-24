@@ -23,7 +23,9 @@
     "test:reporte": "node --import tsx --test scripts/test-reporte-creditos.mjs",
     "test:documentos": "tsx --env-file=.env scripts/test-documentos-legales.mts",
     "test:simular-cuota": "tsx --env-file=.env scripts/test-simular-cuota.mts",
-    "test:dashboard": "tsx --env-file=.env scripts/test-dashboard.mts"
+    "test:dashboard": "tsx --env-file=.env scripts/test-dashboard.mts",
+    "test:plan-mora": "tsx --env-file=.env scripts/test-plan-mora.mts",
+    "test:datos-personales": "tsx --env-file=.env scripts/test-datos-personales.mts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1146.0",

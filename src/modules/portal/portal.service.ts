@@ -8,6 +8,7 @@ import { SecurityError } from '../security/security.service.js';
 import { baseEnlacesPortal } from '../plataforma/plataforma.service.js';
 import { iniciarVerificacionJumio } from '../jumio/jumio.service.js';
 import { notificarSolicitudPagaduria } from '../creditos/notificaciones-cliente.js';
+import { construirPlanPagosPdf, datosPlanPagos, nombreArchivoPlanPagos, resumirCuotas } from '../creditos/plan-pagos.js';
 import {
   decodeArchivo,
   guardarModalidadCredito,
@@ -735,6 +736,29 @@ export async function assertCreditoDelCliente(clienteId: number, creditoId: numb
     [creditoId, cliente.identificacion]
   );
   if (!result.rowCount) throw new SecurityError('Solicitud no encontrada', 404);
+}
+
+const hoyBogota = () => new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Bogota' }).format(new Date());
+
+/** The client's cuotas with what is still owed on each, plus a summary. Mora is kept current by the daily job. */
+export async function listCuotasPortal(clienteId: number, creditoId: number) {
+  await assertCreditoDelCliente(clienteId, creditoId);
+  const r = await pool.query<{ numero_cuota: number; fecha: string; valor_cuota: string; valor_mora: string; mora_pagada: string; valor_pagado: string; dias_mora: number; estado: string }>(
+    `select numero_cuota, to_char(fecha_vencimiento, 'YYYY-MM-DD') as fecha, valor_cuota, valor_mora, mora_pagada, valor_pagado, dias_mora, estado
+     from "Creditos"."TBL_CREDITO_CUOTAS" where id_credito = $1 order by numero_cuota`, [creditoId]);
+  const cuotas = r.rows.map((q) => ({
+    numero: q.numero_cuota, vence: q.fecha, valorCuota: Number(q.valor_cuota), mora: Math.max(0, Number(q.valor_mora) - Number(q.mora_pagada)),
+    pagado: Number(q.valor_pagado), saldo: Math.max(0, Number(q.valor_cuota) + Number(q.valor_mora) - Number(q.valor_pagado)),
+    diasMora: Number(q.dias_mora), estado: q.estado
+  }));
+  return { resumen: resumirCuotas(cuotas, hoyBogota()), cuotas };
+}
+
+export async function planPagosPortalPdf(clienteId: number, creditoId: number) {
+  await assertCreditoDelCliente(clienteId, creditoId);
+  const plan = await datosPlanPagos(creditoId);
+  if (!plan) throw new SecurityError('Tu crédito todavía no tiene plan de pagos: se genera al desembolsar.', 404);
+  return { pdf: await construirPlanPagosPdf(plan), nombreArchivo: nombreArchivoPlanPagos(plan.credito.consecutivo) };
 }
 
 export async function listSoportesPortal(clienteId: number, creditoId: number) {

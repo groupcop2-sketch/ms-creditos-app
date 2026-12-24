@@ -51,8 +51,10 @@ import {
   updateCreditoDocumento,
   updateCreditoEtapa,
   ensureEgresos,
-  asignarAsesorCredito
+  asignarAsesorCredito,
+  recalcularMoraCartera
 } from './creditos.service.js';
+import { env } from '../../config/env.js';
 
 const creditoSchema = z.object({
   idProductoCredito: z.coerce.number().int().positive(),
@@ -200,6 +202,14 @@ export async function creditosRoutes(app: FastifyInstance) {
   await ensurePermisosEtapa().catch((err) => app.log.error(err, 'No se pudieron crear los permisos por etapa'));
 
   app.get('/catalogos', { preHandler: [app.authenticate] }, async () => listCreditosCatalogs());
+
+  // Daily job: Vercel calls it (vercel.json > crons) with CRON_SECRET as the bearer token; no user session.
+  app.get('/mora/actualizacion-diaria', async (request, reply) => {
+    if (!env.CRON_SECRET || request.headers.authorization !== `Bearer ${env.CRON_SECRET}`) return reply.code(401).send({ message: 'No autorizado' });
+    const resultado = await recalcularMoraCartera();
+    request.log.info(resultado, 'Mora diaria recalculada');
+    return resultado;
+  });
 
   app.get('/', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => listCreditos(await lineasDeRequest(request)));
 

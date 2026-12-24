@@ -3,7 +3,7 @@ import { ensureCreditoEstudiosTable, hasEstudioCredito } from './estudio-credito
 import { assertEtapaAbierta, assertPuedeReabrirValidacion, countSoportesClientePendientes, esEtapaEstudio } from './soportes-cliente.js';
 import { ensureEgresosSchema, formatNumeroEgreso } from './egresos.js';
 import { condicionLinea, ensureLineasNegocio, inversionistaEnLineaSql } from '../lineas-negocio/lineas-negocio.js';
-import { notificarEtapaAprobadaCliente, notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
+import { notificarEtapaAprobadaCliente, notificarPlanPagosCliente, notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
 import { assertAprobacionEmpresa } from './visacion.js';
 import { assertPermisoEtapa } from './permisos-etapa.js';
 import crypto from 'node:crypto';
@@ -19,7 +19,7 @@ import {
 } from '../storage/s3.service.js';
 import { getConfigPlataforma, getLogo } from '../plataforma/plataforma.service.js';
 import { aplicarFianza, montoMaximoPrestamo, type FianzaElegida } from './propuesta-condiciones.js';
-import { interesCorrienteDelMes } from '../productos-creditos/configuracion-financiera.service.js';
+import { interesCorrienteDelMes, usuraMensualVigente } from '../productos-creditos/configuracion-financiera.service.js';
 import { construirCertificadoPdf, evaluarCertificados, nombreArchivoCertificado, type TipoCertificado } from './certificados.js';
 
 interface CatalogRow {
@@ -1145,7 +1145,33 @@ async function configMora(client: ClientLike, creditoId: number) {
      limit 1`,
     [creditoId]
   );
-  return { tasaMoraMensual: Number(config.rows[0]?.tasa_mora_mensual ?? 2), diasGraciaMora: Number(config.rows[0]?.mora_despues_vencimiento ?? 0) };
+  const configurada = Number(config.rows[0]?.tasa_mora_mensual ?? 2);
+  // La mora no puede pasar la usura (art. 884 C. de Co.): se cobra la menor entre la del producto y la usura vigente.
+  // shortcut: usa la usura de hoy para todos los días de mora; si se pide exactitud por mes, liquidar día a día con la de cada mes.
+  const usura = await usuraMensualVigente(undefined, client);
+  return { tasaMoraMensual: usura === null ? configurada : Math.min(configurada, usura), diasGraciaMora: Number(config.rows[0]?.mora_despues_vencimiento ?? 0) };
+}
+
+/** Daily job: brings mora (days, value, state) up to date for every disbursed credit with unpaid cuotas. One transaction per credit. */
+export async function recalcularMoraCartera() {
+  return withClient(async (client) => {
+    const creditos = await client.query<{ id_credito: number }>(
+      `select distinct c.id_credito from "Creditos"."TBL_CREDITOS" c
+       inner join "Creditos"."TBL_CREDITO_CUOTAS" q on q.id_credito = c.id_credito
+       where c.v_estado_solicitud = 'DESEMBOLSADO' and q.estado <> 'PAGADA'`);
+    const errores: Array<{ creditoId: number; error: string }> = [];
+    for (const { id_credito } of creditos.rows) {
+      try {
+        await client.query('begin');
+        await recalcularMoraCredito(client, id_credito);
+        await client.query('commit');
+      } catch (error) {
+        await client.query('rollback').catch(() => undefined);
+        errores.push({ creditoId: id_credito, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return { creditos: creditos.rows.length - errores.length, errores };
+  });
 }
 
 /** Mora de una cuota no pagada a una fecha: tasa mensual / 30 por día, después de los días de gracia. */
@@ -3250,6 +3276,8 @@ export async function registrarDesembolso(creditoId: number, input: RegistrarDes
       );
 
       await client.query('commit');
+      // After commit: the plan exists; the email never throws, so a mail failure does not undo the disbursement.
+      await notificarPlanPagosCliente(creditoId, input.usuarioId);
       return getCreditoExpediente(creditoId);
     } catch (error) {
       await client.query('rollback');

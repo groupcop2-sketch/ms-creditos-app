@@ -78,7 +78,7 @@ function textoCertificado(tipo: TipoCertificado, e: Entidad, c: DatosCredito, ev
   ];
 }
 
-const AZUL = rgb(0.08, 0.2, 0.36), TEXTO = rgb(0.08, 0.1, 0.13), GRIS = rgb(0.35, 0.39, 0.45), LINEA = rgb(0.85, 0.87, 0.9);
+export const AZUL = rgb(0.08, 0.2, 0.36), TEXTO = rgb(0.08, 0.1, 0.13), GRIS = rgb(0.35, 0.39, 0.45), LINEA = rgb(0.85, 0.87, 0.9);
 
 /** Formal A4 certificate. Only data stored in the system is printed: no signature or entity data is made up. */
 export async function construirCertificadoPdf(tipo: TipoCertificado, e: Entidad, c: DatosCredito, ev: ReturnType<typeof evaluarCertificados>, corte: string, expedido: Date) {

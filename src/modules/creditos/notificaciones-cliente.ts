@@ -1,6 +1,7 @@
 import { pool } from '../../lib/db.js';
 import { isMailConfigured, sendMail } from '../../lib/mailer.js';
 import { getUrlPortal } from '../plataforma/plataforma.service.js';
+import { construirPlanPagosPdf, datosPlanPagos, fechaCorta, nombreArchivoPlanPagos } from './plan-pagos.js';
 
 export const TIPO_SOPORTE_LABEL: Record<string, string> = {
   CEDULA_FRENTE: 'Foto de la cédula (frente)',
@@ -149,7 +150,7 @@ export async function notificarPropuestaCliente(aviso: AvisoPropuesta) {
   }
 }
 
-async function enviarYRegistrar(creditoId: number, correo: string | null | undefined, sinCorreo: string, mail: { subject: string; text: string; html: string },
+async function enviarYRegistrar(creditoId: number, correo: string | null | undefined, sinCorreo: string, mail: { subject: string; text: string; html: string; attachments?: Array<{ filename: string; content: Buffer; contentType?: string }> },
   acciones: [string, string], observacion: string, usuarioId?: number | null) {
   let enviado = false;
   let detalle: string;
@@ -168,6 +169,38 @@ async function enviarYRegistrar(creditoId: number, correo: string | null | undef
     [creditoId, enviado ? acciones[0] : acciones[1], `${observacion} (correo ${detalle})`, usuarioId ?? null]
   ).catch(() => undefined);
   return { enviado, detalle };
+}
+
+/** After the disbursement: emails the client their payment plan as a PDF. Never throws; logs the attempt in the credit history. */
+export async function notificarPlanPagosCliente(creditoId: number, usuarioId?: number | null) {
+  try {
+    const plan = await datosPlanPagos(creditoId);
+    if (!plan) return { enviado: false, detalle: 'El crédito no tiene plan de pagos' };
+    const { credito } = plan;
+    const nombre = credito.nombreCliente.split(' ')[0] || credito.nombreCliente;
+    const primera = plan.cuotas[0];
+    const portal = (await getUrlPortal())?.replace(/\/$/, '');
+    const resumen = `Tu crédito tiene ${plan.cuotas.length} cuotas. La primera es de ${pesos(primera.valorCuota)} y vence el ${fechaCorta(primera.vence)}.`;
+    const subject = `Crédito ${credito.consecutivo}: tu plan de pagos`;
+    const text = [
+      `Hola ${nombre},`, '',
+      `Tu crédito ${credito.consecutivo} fue desembolsado. Te enviamos adjunto tu plan de pagos con el valor y la fecha de cada cuota.`, resumen, '',
+      portal ? `También puedes ver tus cuotas en el portal: ${portal}` : 'También puedes ver tus cuotas en el portal de clientes.', '',
+      'Si tienes dudas, responde a este correo.'
+    ].join('\n');
+    const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#0f1a2a;max-width:560px">
+      <p>Hola ${esc(nombre)},</p>
+      <p>Tu crédito <strong>${esc(credito.consecutivo)}</strong> fue desembolsado. Te enviamos adjunto tu plan de pagos con el valor y la fecha de cada cuota.</p>
+      <p style="margin:16px 0;padding:12px 16px;border-left:4px solid #067647;background:#ecfdf3">${esc(resumen)}</p>
+      <p>${portal ? `También puedes ver tus cuotas en el <a href="${esc(portal)}">portal de clientes</a>.` : 'También puedes ver tus cuotas en el portal de clientes.'}</p>
+      <p style="color:#5a6577">Si tienes dudas, responde a este correo.</p>
+    </div>`;
+    const attachments = [{ filename: nombreArchivoPlanPagos(credito.consecutivo), content: await construirPlanPagosPdf(plan), contentType: 'application/pdf' }];
+    return await enviarYRegistrar(creditoId, credito.correoCliente, 'el cliente no tiene correo registrado', { subject, text, html, attachments },
+      ['CORREO_CLIENTE_ENVIADO', 'CORREO_CLIENTE_NO_ENVIADO'], 'Plan de pagos enviado al cliente', usuarioId);
+  } catch (err) {
+    return { enviado: false, detalle: err instanceof Error ? err.message : 'error' };
+  }
 }
 
 /** Tells the client a stage of their credit was approved, and what comes next. Never throws; logs the attempt. */

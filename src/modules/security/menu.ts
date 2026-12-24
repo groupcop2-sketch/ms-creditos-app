@@ -48,6 +48,7 @@ export const MENU: ItemMenu[] = [
   { codigo: 'usuarios', nombre: 'Usuarios', grupo: 'Seguridad', requiere: ['usuarios:read'], semilla: 'usuarios:read' },
   { codigo: 'roles', nombre: 'Roles y permisos', grupo: 'Seguridad', requiere: ['roles:read', 'permisos:read', 'modulos:read'], semilla: 'roles:read' },
   { codigo: 'configuracion', nombre: 'Configuración', grupo: 'Seguridad', requiere: [], semilla: 'roles:read' },
+  { codigo: 'datos-personales', nombre: 'Datos personales (titulares)', grupo: 'Seguridad', requiere: [], semilla: 'roles:read' },
   { codigo: 'utilitarios', nombre: 'Utilitarios', grupo: 'Seguridad', requiere: ['utilitarios:read'], semilla: 'utilitarios:read' }
 ];
 export const permisoMenu = (codigo: string) => `menu:${codigo}`;

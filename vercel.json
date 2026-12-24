@@ -1,6 +1,7 @@
 {
   "crons": [
-    { "path": "/api/v1/tasas/actualizacion-mensual", "schedule": "0 11 1-3 * *" }
+    { "path": "/api/v1/tasas/actualizacion-mensual", "schedule": "0 11 1-3 * *" },
+    { "path": "/api/v1/creditos/mora/actualizacion-diaria", "schedule": "0 10 * * *" }
   ],
   "headers": [
     {

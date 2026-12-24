@@ -446,6 +446,16 @@ export async function interesCorrienteDelMes(hoy = hoyBogota(), client: Pick<Cli
   return { mes, ano, tasaMensual };
 }
 
+/** Usury rate (monthly, base 360) in force on `hoy`: that month's, else the latest loaded before it. Null when none is loaded. */
+export async function usuraMensualVigente(hoy = hoyBogota(), client: Pick<ClientLike, 'query'> = pool) {
+  const clave = (ano: number, mes: string) => ano * 12 + MONTH_NAMES.indexOf(mes);
+  const limite = clave(Number(hoy.slice(0, 4)), MONTH_NAMES[Number(hoy.slice(5, 7)) - 1]);
+  const r = await client.query<{ tasa_mensual: string; ano: number; mes: string }>(
+    `select tasa_mensual, ano, mes from "Creditos"."TBL_TASAS_REFERENCIA" where tipo_tasa = 'USURA' and base = 360 and ano <= $1`, [Number(hoy.slice(0, 4))]);
+  const vigente = r.rows.filter((t) => clave(Number(t.ano), t.mes) <= limite).sort((a, b) => clave(Number(b.ano), b.mes) - clave(Number(a.ano), a.mes))[0];
+  return vigente ? Number(vigente.tasa_mensual) : null;
+}
+
 /**
  * Sets INTERES CORRIENTE of every product to this month's rate (interesCorrienteDelMes).
  * Products with a flat total interest (MTB) keep theirs: their formula does not use this rate.

@@ -21,6 +21,7 @@ import { aliadosRoutes } from './modules/aliados/aliados.routes.js';
 import { comercialesRoutes } from './modules/comerciales/comerciales.routes.js';
 import { vendedorRoutes } from './modules/comerciales/vendedor.routes.js';
 import { creditosRoutes } from './modules/creditos/creditos.routes.js';
+import { datosPersonalesRoutes } from './modules/datos-personales/datos-personales.routes.js';
 import { portalRoutes } from './modules/portal/portal.routes.js';
 import { productosCreditosRoutes } from './modules/productos-creditos/productos-creditos.routes.js';
 import { configuracionFinancieraRoutes } from './modules/productos-creditos/configuracion-financiera.routes.js';
@@ -151,6 +152,7 @@ async function main() {
   await app.register(configuracionFinancieraRoutes, { prefix: '/api/v1' });
   await app.register(creditosRoutes, { prefix: '/api/v1/creditos' });
   await app.register(portalRoutes, { prefix: '/api/v1/portal' });
+  await app.register(datosPersonalesRoutes, { prefix: '/api/v1/datos-personales' });
   await app.register(dashboardRoutes, { prefix: '/api/v1/dashboard' });
   await app.register(documentosRoutes, { prefix: '/api/v1/documentos' });
   await app.register(firmasRoutes, { prefix: '/api/v1/firmas' });

@@ -7,6 +7,8 @@ import {
   completePortalLaborProfile,
   crearSolicitudPortalCredito,
   listSoportesPortal,
+  listCuotasPortal,
+  planPagosPortalPdf,
   responderPropuestaPortal,
   subirSoportePortal,
   getPortalClientById,
@@ -20,6 +22,15 @@ import {
   simularPortalCredito,
   simularPortalCreditoPublico
 } from './portal.service.js';
+import {
+  autorizacionVigente, crearSolicitudDatos, listSolicitudesDatosCliente, politicaDatos, registrarAutorizacion, TIPOS_SOLICITUD
+} from '../datos-personales/datos-personales.service.js';
+
+// Vercel sets x-forwarded-for to the caller's IP; locally it falls back to the socket address.
+const contexto = (request: FastifyRequest) => ({
+  ip: String(request.headers['x-forwarded-for'] ?? request.ip).split(',')[0].trim(),
+  userAgent: request.headers['user-agent'] ?? null
+});
 
 const registerSchema = z.object({
   identificacion: z.string().trim().min(4),
@@ -37,7 +48,9 @@ const registerSchema = z.object({
   fechaIngreso: z.string().trim().nullable().optional(),
   salario: z.coerce.number().positive().nullable().optional(),
   neto: z.coerce.number().nonnegative().nullable().optional(),
-  tieneEmbargos: z.boolean().nullable().optional()
+  tieneEmbargos: z.boolean().nullable().optional(),
+  /** Data-treatment authorization ticked in the sign-up form; recorded as evidence. */
+  autorizaTratamiento: z.boolean().optional()
 });
 
 const laborProfileSchema = z.object({
@@ -119,8 +132,9 @@ export async function portalRoutes(app: FastifyInstance) {
   app.get('/catalogos', async () => listPortalCatalogs());
 
   app.post('/registro', async (request) => {
-    const body = registerSchema.parse(request.body);
+    const { autorizaTratamiento, ...body } = registerSchema.parse(request.body);
     const response = await registerPortalClient(body);
+    if (autorizaTratamiento) await registrarAutorizacion(response.cliente, 'REGISTRO', contexto(request));
     const token = app.jwt.sign({ portal: true, clienteId: response.cliente.id } as never);
     return {
       token,
@@ -149,6 +163,31 @@ export async function portalRoutes(app: FastifyInstance) {
   app.post('/confirm-email', async (request) => {
     const body = confirmEmailSchema.parse(request.body);
     return confirmPortalEmail(body);
+  });
+
+  app.get('/politica-datos', async () => politicaDatos());
+
+  app.get('/autorizacion-datos', { preHandler: [authenticatePortal] }, async (request) => {
+    const user = request.user as unknown as PortalJwtPayload;
+    return autorizacionVigente(user.clienteId);
+  });
+
+  app.post('/autorizacion-datos', { preHandler: [authenticatePortal] }, async (request) => {
+    const user = request.user as unknown as PortalJwtPayload;
+    z.object({ acepta: z.literal(true) }).parse(request.body);
+    await registrarAutorizacion(await getPortalClientById(user.clienteId), 'PORTAL', contexto(request));
+    return autorizacionVigente(user.clienteId);
+  });
+
+  app.get('/solicitudes-datos', { preHandler: [authenticatePortal] }, async (request) => {
+    const user = request.user as unknown as PortalJwtPayload;
+    return listSolicitudesDatosCliente(user.clienteId);
+  });
+
+  app.post('/solicitudes-datos', { preHandler: [authenticatePortal] }, async (request) => {
+    const user = request.user as unknown as PortalJwtPayload;
+    const body = z.object({ tipo: z.enum(TIPOS_SOLICITUD), detalle: z.string().trim().min(10).max(3000) }).parse(request.body);
+    return crearSolicitudDatos(await getPortalClientById(user.clienteId), body);
   });
 
   app.get('/me', { preHandler: [authenticatePortal] }, async (request) => {
@@ -190,6 +229,19 @@ export async function portalRoutes(app: FastifyInstance) {
     return responderPropuestaPortal(user.clienteId, params.id, params.propuestaId, body.acepta, body.comentario ?? null);
   });
 
+  app.get('/creditos/:id/cuotas', { preHandler: [authenticatePortal] }, async (request) => {
+    const user = request.user as unknown as PortalJwtPayload;
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    return listCuotasPortal(user.clienteId, params.id);
+  });
+
+  app.get('/creditos/:id/plan-pagos', { preHandler: [authenticatePortal] }, async (request, reply) => {
+    const user = request.user as unknown as PortalJwtPayload;
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const file = await planPagosPortalPdf(user.clienteId, params.id);
+    return reply.header('Content-Type', 'application/pdf').header('Content-Disposition', `attachment; filename="${file.nombreArchivo}"`).send(file.pdf);
+  });
+
   app.get('/creditos/:id/soportes', { preHandler: [authenticatePortal] }, async (request) => {
     const user = request.user as unknown as PortalJwtPayload;
     const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
@@ -219,7 +271,12 @@ export async function portalRoutes(app: FastifyInstance) {
     const user = request.user as unknown as PortalJwtPayload;
     const cliente = await getPortalClientById(user.clienteId);
     if (!cliente.perfilCompleto) return replyProfileRequired();
-    const body = solicitudPortalSchema.parse(request.body);
+    const { aceptaTratamientoDatos, ...body } = solicitudPortalSchema.extend({ aceptaTratamientoDatos: z.boolean().optional() }).parse(request.body);
+    // No credit request without a recorded data-treatment authorization (Ley 1581, art. 9).
+    if (!(await autorizacionVigente(user.clienteId)).vigente) {
+      if (!aceptaTratamientoDatos) throw new SecurityError('Debes autorizar el tratamiento de tus datos personales para enviar la solicitud', 409);
+      await registrarAutorizacion(cliente, 'SOLICITUD', contexto(request));
+    }
     return crearSolicitudPortalCredito(user.clienteId, body);
   });
 }
