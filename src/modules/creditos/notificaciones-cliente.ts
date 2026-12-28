@@ -1,6 +1,6 @@
 import { pool } from '../../lib/db.js';
 import { isMailConfigured, sendMail } from '../../lib/mailer.js';
-import { getUrlPortal } from '../plataforma/plataforma.service.js';
+import { getConfigPlataforma, getUrlPortal } from '../plataforma/plataforma.service.js';
 import { construirPlanPagosPdf, datosPlanPagos, fechaCorta, nombreArchivoPlanPagos } from './plan-pagos.js';
 
 export const TIPO_SOPORTE_LABEL: Record<string, string> = {
@@ -357,5 +357,58 @@ export async function notificarTrasladoPagaduria(aviso: { creditoId: number; emp
       ['CORREO_CLIENTE_ENVIADO', 'CORREO_CLIENTE_NO_ENVIADO'], `Aviso de traslado (antes: ${aviso.empresaAnterior ?? 'cobro directo'})`, aviso.usuarioId);
   } catch {
     // Notices never break the transfer itself.
+  }
+}
+
+/**
+ * The employer answered the visación letter from its user: tells the financiera (same one as the new-request notice,
+ * else the platform support email) so the credit team acts on it. Never throws; logs the attempt.
+ */
+export async function notificarDecisionEmpresa(creditoId: number, d: { aprobada: boolean; quien: string; cargo: string | null; motivo?: string; justificacion?: string }) {
+  try {
+    const c = await pool.query<{ consecutivo: string; nombre: string; identificacion: string; empresa: string | null; financiera: string | null; correo_financiera: string | null }>(
+      `select c.consecutivo, c.v_nombre_cliente as nombre, c.v_identificacion_cliente as identificacion, e.v_razon_social as empresa,
+         coalesce(f.v_razon_social, l.v_razon_social) as financiera,
+         coalesce(nullif(trim(f.v_correo), ''), nullif(trim(l.v_correo), '')) as correo_financiera
+       from "Creditos"."TBL_CREDITOS" c
+       left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
+       left join "Creditos"."TBL_LIBRANZERAS" l on l.id_libranzera = c.id_libranzera
+       left join lateral (
+         select fi.v_razon_social, fi.v_correo from "Creditos"."TBL_FINANCIERA" fi
+         where fi.ind_activo is not false and nullif(trim(fi.v_correo), '') is not null
+           and (fi.id_libranzera = c.id_libranzera
+             or (fi.id_libranzera is null and (select count(*) from "Creditos"."TBL_FINANCIERA" x where x.ind_activo is not false) = 1))
+         order by (fi.id_libranzera = c.id_libranzera) desc nulls last
+         limit 1
+       ) f on true
+       where c.id_credito = $1`, [creditoId]);
+    const r = c.rows[0];
+    if (!r) return { enviado: false, detalle: 'Crédito no encontrado' };
+    const correo = r.correo_financiera ?? (await getConfigPlataforma()).correoSoporte;
+    const empresa = r.empresa ?? 'La empresa';
+    const firma = `${d.quien.trim()}${d.cargo?.trim() ? ` (${d.cargo.trim()})` : ''}`;
+    const subject = d.aprobada
+      ? `Crédito ${r.consecutivo}: ${empresa} aprobó el descuento por libranza`
+      : `Crédito ${r.consecutivo}: ${empresa} NO aprobó el descuento por libranza`;
+    const filas: Array<[string, string]> = [
+      ['Crédito', r.consecutivo], ['Empleado', r.nombre], ['Identificación', r.identificacion], ['Respondió', firma],
+      ...(d.aprobada ? [] : [['Motivo', d.motivo ?? ''], ['Justificación', d.justificacion?.trim() ?? '']] as Array<[string, string]>)
+    ];
+    const siguiente = d.aprobada
+      ? 'La empresa cargó la carta firmada. Revísala en el crédito, etapa de aprobación, y continúa con la firma del cliente.'
+      : 'Revisa el crédito: puedes ajustar las condiciones y enviar una nueva carta, o rechazarlo.';
+    const text = [`Equipo ${r.financiera ?? 'de crédito'},`, '', ...filas.map(([k, v]) => `${k}: ${v}`), '', siguiente].join('\n');
+    const html = `<div style="font-family:Arial,sans-serif;font-size:15px;color:#0f1a2a;max-width:560px">
+      <p>Equipo ${esc(r.financiera ?? 'de crédito')},</p>
+      <p style="margin:16px 0;padding:12px 16px;border-left:4px solid ${d.aprobada ? '#067647;background:#ecfdf3' : '#b42318;background:#fef3f2'}"><strong>${esc(subject)}</strong></p>
+      <table style="border-collapse:collapse;width:100%;margin:12px 0">
+        ${filas.map(([k, v]) => `<tr><td style="padding:8px;border-bottom:1px solid #e4e7ec;color:#5a6577">${k}</td><td style="padding:8px;border-bottom:1px solid #e4e7ec"><strong>${esc(v)}</strong></td></tr>`).join('')}
+      </table>
+      <p>${esc(siguiente)}</p>
+    </div>`;
+    return await enviarYRegistrar(creditoId, correo, 'la financiera no tiene correo registrado', { subject, text, html },
+      ['CORREO_FINANCIERA_ENVIADO', 'CORREO_FINANCIERA_NO_ENVIADO'], d.aprobada ? 'Aviso de aprobación de la empresa' : 'Aviso de rechazo de la empresa');
+  } catch (err) {
+    return { enviado: false, detalle: err instanceof Error ? err.message : 'error' };
   }
 }

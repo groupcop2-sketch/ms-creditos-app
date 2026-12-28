@@ -4,6 +4,7 @@ import { isMailConfigured, sendMail } from '../../lib/mailer.js';
 import { createTextPdf } from '../documentos/documentos.service.js';
 import { SecurityError } from '../security/security.service.js';
 import { assertEtapaAbierta, decodeArchivo } from './soportes-cliente.js';
+import { notificarDecisionEmpresa } from './notificaciones-cliente.js';
 
 export type DatosVisacion = {
   consecutivo: string;
@@ -29,7 +30,7 @@ export type ExtrasVisacion = {
   firmanteCargo: string;
 };
 
-const esVisacion = (key: string) => key.includes('APROB') || key.includes('COMITE') || key.includes('VISACION');
+export const esVisacion = (key: string) => key.includes('APROB') || key.includes('COMITE') || key.includes('VISACION');
 
 const money = (value: number) =>
   new Intl.NumberFormat('es-CO', { style: 'currency', currency: 'COP', maximumFractionDigits: 0 }).format(value);
@@ -309,10 +310,23 @@ function ensureAprobacionEmpresaTable() {
       contenido bytea null,
       id_usuario integer null,
       fec_creacion timestamp without time zone not null default now()
-    )
+    );
+    alter table "Creditos"."TBL_CREDITO_APROBACION_EMPRESA"
+      add column if not exists resultado varchar(20) not null default 'APROBADA',
+      add column if not exists motivo varchar(40) null;
   `).then(() => undefined).catch((err) => { aprobacionTablaLista = null; throw err; });
   return aprobacionTablaLista;
 }
+
+/** Why an employer does not approve the payroll deduction. */
+export const MOTIVOS_RECHAZO_EMPRESA = {
+  SIN_CUPO: 'No tiene cupo o capacidad de descuento',
+  RETIRO: 'Está en proceso de retiro o ya no trabaja en la empresa',
+  CONTRATO: 'Su tipo de contrato no permite el descuento',
+  EMBARGOS: 'Tiene embargos u otros descuentos que lo impiden',
+  OTRO: 'Otro motivo'
+} as const;
+export type MotivoRechazoEmpresa = keyof typeof MOTIVOS_RECHAZO_EMPRESA;
 
 export async function requiereAprobacionEmpresa(creditoId: number) {
   const r = await pool.query<{ tipo: string | null }>(
@@ -330,9 +344,9 @@ export async function getAprobacionEmpresa(creditoId: number) {
   await ensureAprobacionEmpresaTable();
   const r = await pool.query<{
     id_aprobacion_empresa: number; fecha_aprobacion: string; aprobado_por: string; cargo: string | null;
-    observacion: string | null; nombre_archivo: string | null; fec_creacion: string; usuario: string | null;
+    observacion: string | null; nombre_archivo: string | null; fec_creacion: string; usuario: string | null; resultado: 'APROBADA' | 'RECHAZADA'; motivo: MotivoRechazoEmpresa | null;
   }>(
-    `select a.id_aprobacion_empresa, a.fecha_aprobacion::text, a.aprobado_por, a.cargo, a.observacion, a.nombre_archivo,
+    `select a.id_aprobacion_empresa, a.fecha_aprobacion::text, a.aprobado_por, a.cargo, a.observacion, a.nombre_archivo, a.resultado, a.motivo,
        a.fec_creacion, coalesce(u.v_nom_completo, u.v_nom_usuario) as usuario
      from "Creditos"."TBL_CREDITO_APROBACION_EMPRESA" a
      left join "Creditos"."TBL_USUARIOS" u on u.id_usuario = a.id_usuario
@@ -348,7 +362,10 @@ export async function getAprobacionEmpresa(creditoId: number) {
     observacion: row.observacion,
     nombreArchivo: row.nombre_archivo,
     fechaRegistro: row.fec_creacion,
-    usuario: row.usuario
+    usuario: row.usuario,
+    /** Latest employer decision wins: a rejection can be followed by an approval and vice versa. */
+    resultado: row.resultado,
+    motivo: row.motivo ? MOTIVOS_RECHAZO_EMPRESA[row.motivo] ?? row.motivo : null
   } : null;
 }
 
@@ -397,8 +414,16 @@ export async function getAprobacionEmpresaArchivo(aprobacionId: number) {
 
 /** Payroll loans cannot go to the client for signature (or close Visación) until the employer approved. */
 export async function assertAprobacionEmpresa(creditoId: number, accion: string) {
+  // A pending proposal would leave the signed documents with the old amount.
+  const propuesta = await pool.query(`select 1 from "Creditos"."TBL_CREDITO_PROPUESTAS" where id_credito = $1 and estado = 'PENDIENTE' limit 1`, [creditoId])
+    .catch(() => ({ rowCount: 0 })); // table not created yet = no proposals
+  if (propuesta.rowCount) throw new SecurityError(`El cliente todavía no responde la propuesta de nuevas condiciones: espera su respuesta o retírala antes de ${accion}`, 409);
   if (!(await requiereAprobacionEmpresa(creditoId))) return;
-  if (!(await getAprobacionEmpresa(creditoId))) {
+  const decision = await getAprobacionEmpresa(creditoId);
+  if (decision?.resultado === 'RECHAZADA') {
+    throw new SecurityError(`La empresa no aprobó el descuento (${decision.motivo}). Para ${accion} registra una nueva aprobación de la empresa en Visación`, 409);
+  }
+  if (!decision) {
     throw new SecurityError(`Antes de ${accion} registra la aprobación de la empresa en Visación`, 409);
   }
 }
@@ -419,7 +444,7 @@ export async function cartasPendientesEmpresa(empresaId: number) {
        where x.id_credito = c.id_credito order by x.fec_creacion desc limit 1
      ) v
      where c.id_empresa = $1
-       and not exists (select 1 from "Creditos"."TBL_CREDITO_APROBACION_EMPRESA" a where a.id_credito = c.id_credito)
+       and not exists (select 1 from "Creditos"."TBL_CREDITO_APROBACION_EMPRESA" a where a.id_credito = c.id_credito and a.fec_creacion > v.fec_creacion)
        and not exists (select 1 from "Creditos"."TBL_CREDITO_ETAPAS" ce where ce.id_credito = c.id_credito and ce.estado_etapa = 'RECHAZADA')
      order by v.fec_creacion desc`,
     [empresaId]
@@ -452,5 +477,29 @@ export async function subirCartaFirmadaEmpresa(
   const c = await pool.query('select 1 from "Creditos"."TBL_CREDITOS" where id_credito = $1 and id_empresa = $2', [creditoId, empresaId]);
   if (!c.rowCount) throw new SecurityError('Crédito no encontrado', 404);
   await registrarAprobacionEmpresa(creditoId, { ...input, observacion: 'Carta firmada cargada por la empresa desde su usuario' });
+  await notificarDecisionEmpresa(creditoId, { aprobada: true, quien: input.aprobadoPor, cargo: input.cargo ?? null });
+  return cartasPendientesEmpresa(empresaId);
+}
+
+/** The employer does not approve the payroll deduction. The credit is not rejected here: the credit team gets the reason and decides. */
+export async function rechazarCreditoEmpresa(
+  empresaId: number,
+  creditoId: number,
+  input: { motivo: MotivoRechazoEmpresa; justificacion: string; rechazadoPor: string; cargo?: string | null; usuarioId: number }
+) {
+  await ensureAprobacionEmpresaTable();
+  const pendiente = (await cartasPendientesEmpresa(empresaId)).some((c) => c.idCredito === creditoId);
+  if (!pendiente) throw new SecurityError('Este crédito no tiene una carta pendiente de tu respuesta', 404);
+  await assertEtapaAbierta(creditoId, esVisacion, 'registrar la respuesta de la empresa');
+  const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Bogota' });
+  await pool.query(
+    `insert into "Creditos"."TBL_CREDITO_APROBACION_EMPRESA" (id_credito, fecha_aprobacion, aprobado_por, cargo, observacion, resultado, motivo, id_usuario)
+     values ($1, $2, $3, $4, $5, 'RECHAZADA', $6, $7)`,
+    [creditoId, hoy, input.rechazadoPor.trim(), input.cargo?.trim() || null, input.justificacion.trim(), input.motivo, input.usuarioId]);
+  await pool.query(
+    `insert into "Creditos"."TBL_CREDITO_HISTORIAL" (id_credito, accion, observacion, id_usuario) values ($1, 'RECHAZO_EMPRESA', $2, $3)`,
+    [creditoId, `La empresa no aprobó: ${MOTIVOS_RECHAZO_EMPRESA[input.motivo]}. ${input.justificacion.trim()} (${input.rechazadoPor.trim()})`, input.usuarioId]
+  ).catch(() => undefined);
+  await notificarDecisionEmpresa(creditoId, { aprobada: false, quien: input.rechazadoPor, cargo: input.cargo ?? null, motivo: MOTIVOS_RECHAZO_EMPRESA[input.motivo], justificacion: input.justificacion });
   return cartasPendientesEmpresa(empresaId);
 }

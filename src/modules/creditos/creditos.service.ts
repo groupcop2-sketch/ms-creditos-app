@@ -1,10 +1,10 @@
 import { calcularProducto, type AtributoCalculo } from './calculo-producto.js';
 import { ensureCreditoEstudiosTable, hasEstudioCredito } from './estudio-credito.js';
-import { assertEtapaAbierta, assertPuedeReabrirValidacion, countSoportesClientePendientes, esEtapaEstudio } from './soportes-cliente.js';
+import { assertEtapaAbierta, assertPuedeReabrirValidacion, countSoportesClientePendientes, esEtapaEstudio, normalizeStage } from './soportes-cliente.js';
 import { ensureEgresosSchema, formatNumeroEgreso } from './egresos.js';
 import { condicionLinea, ensureLineasNegocio, inversionistaEnLineaSql } from '../lineas-negocio/lineas-negocio.js';
 import { notificarEtapaAprobadaCliente, notificarPlanPagosCliente, notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
-import { assertAprobacionEmpresa } from './visacion.js';
+import { assertAprobacionEmpresa, esVisacion } from './visacion.js';
 import { assertPermisoEtapa } from './permisos-etapa.js';
 import crypto from 'node:crypto';
 import type { ClientLike } from '../../lib/db.js';
@@ -4044,6 +4044,28 @@ export async function simularPropuestaCredito(creditoId: number, input: EntradaC
   return withClient(async (client) => (await evaluarCondiciones(client, creditoId, input)).simulacion);
 }
 
+/**
+ * Conditions can change while the study or the approval/visación stage is open: the employer may approve a lower amount.
+ * Not once a final liquidation or an approval decision fixed the amounts: the liquidation reads them from there.
+ */
+async function assertCondicionesEditables(creditoId: number, accion: string) {
+  const etapas = await pool.query<{ des_etapa: string; estado_etapa: string }>(
+    `select e.des_etapa, ce.estado_etapa from "Creditos"."TBL_CREDITO_ETAPAS" ce
+     inner join "Creditos"."TBL_ETAPAS_CREDITO" e on e.id_etapa_credito = ce.id_etapa_credito where ce.id_credito = $1`, [creditoId]);
+  const relevantes = etapas.rows.filter((x) => { const k = normalizeStage(x.des_etapa); return esEtapaEstudio(k) || esVisacion(k); });
+  if (relevantes.length && relevantes.every((x) => x.estado_etapa === 'APROBADA')) {
+    throw new SecurityError(`Las etapas de estudio y aprobación ya están cerradas: no se puede ${accion}`, 409);
+  }
+  const fijas = await pool.query<{ liquidacion: boolean; decision: string | null }>(
+    `select exists (select 1 from "Creditos"."TBL_CREDITO_LIQUIDACIONES_FINALES" where id_credito = $1 and estado = 'VIGENTE') as liquidacion,
+       (select monto_aprobado::text from "Creditos"."TBL_CREDITO_DECISIONES" where id_credito = $1 and decision = 'APROBADO' order by fec_creacion desc limit 1) as decision`,
+    [creditoId]).catch(() => ({ rows: [{ liquidacion: false, decision: null }] })); // tables not created yet = nothing fixed
+  if (fijas.rows[0]?.liquidacion) throw new SecurityError(`El crédito ya tiene liquidación definitiva vigente: anúlala antes de ${accion}`, 409);
+  if (fijas.rows[0]?.decision) {
+    throw new SecurityError(`El crédito ya tiene una decisión de aprobación por ${Number(fijas.rows[0].decision).toLocaleString('es-CO')}: regístrala de nuevo con los valores que correspondan en lugar de ${accion}`, 409);
+  }
+}
+
 /** Current conditions, limits, maximum installment, fianza ratings and proposals, for the study screen. */
 export async function getCondicionesCredito(creditoId: number) {
   return withClient(async (client) => {
@@ -4052,7 +4074,7 @@ export async function getCondicionesCredito(creditoId: number) {
       `select p.*, coalesce(u.v_nom_completo, u.v_nom_usuario) as usuario from "Creditos"."TBL_CREDITO_PROPUESTAS" p
        left join "Creditos"."TBL_USUARIOS" u on u.id_usuario = p.id_usuario
        where p.id_credito = $1 order by p.fec_creacion desc, p.id_credito_propuesta desc`, [creditoId]);
-    const editable = await assertEtapaAbierta(creditoId, esEtapaEstudio, 'cambiar condiciones').then(() => true, () => false);
+    const editable = await assertCondicionesEditables(creditoId, 'cambiar condiciones').then(() => true, () => false);
     return {
       actual: {
         monto: Number(credito.val_monto_solicitado), plazo: credito.num_plazo,
@@ -4066,7 +4088,7 @@ export async function getCondicionesCredito(creditoId: number) {
 }
 
 export async function crearPropuestaCredito(creditoId: number, input: EntradaCondiciones & { observacion?: string | null }, usuarioId: number | null) {
-  await assertEtapaAbierta(creditoId, esEtapaEstudio, 'proponer nuevas condiciones');
+  await assertCondicionesEditables(creditoId, 'proponer nuevas condiciones');
   const creada = await withClient(async (client) => {
     const { base, fianza, simulacion: s } = await evaluarCondiciones(client, creditoId, input);
     if (s.cuotaMaxima == null) throw new SecurityError('Primero guarda el estudio de capacidad de pago: la propuesta se compara con su cuota máxima', 400);
@@ -4115,7 +4137,7 @@ export async function propuestasPendientes(creditoIds: number[]) {
 
 /** Client's answer from the portal. Accepting moves the proposal's amount, term, installment and fianza onto the credit. */
 export async function responderPropuestaCredito(creditoId: number, propuestaId: number, acepta: boolean, comentario: string | null) {
-  if (acepta) await assertEtapaAbierta(creditoId, esEtapaEstudio, 'aceptar la propuesta');
+  if (acepta) await assertCondicionesEditables(creditoId, 'aceptar la propuesta');
   return withClient(async (client) => {
     await ensurePropuestasTable(client);
     await client.query('begin');
