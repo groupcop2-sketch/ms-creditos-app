@@ -44,8 +44,8 @@ export async function trasladarPagaduria(creditoId: number, input: TrasladoInput
   let resultado;
   try {
     await client.query('begin');
-    const c = await client.query<{ id_empresa: number | null; empresa: string | null; saldo: string }>(
-      `select c.id_empresa, e.v_razon_social as empresa,
+    const c = await client.query<{ id_empresa: number | null; empresa: string | null; saldo: string; id_empleado_empresa: number | null; identificacion: string }>(
+      `select c.id_empresa, e.v_razon_social as empresa, c.id_empleado_empresa, c.v_identificacion_cliente as identificacion,
          coalesce((select sum(q.valor_cuota + q.valor_mora - q.valor_pagado) from "Creditos"."TBL_CREDITO_CUOTAS" q
                    where q.id_credito = c.id_credito and q.estado <> 'PAGADA'), 0) as saldo
        from "Creditos"."TBL_CREDITOS" c left join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = c.id_empresa
@@ -59,7 +59,28 @@ export async function trasladarPagaduria(creditoId: number, input: TrasladoInput
       if (!e.rowCount) throw new SecurityError('Empresa no encontrada', 404);
       empresaNueva = e.rows[0].v_razon_social;
     }
-    await client.query('update "Creditos"."TBL_CREDITOS" set id_empresa = $1 where id_credito = $2', [input.idEmpresa, creditoId]);
+    // The employee must already be registered in the new pagaduría: that record carries salary, account and status.
+    let empleadoNuevo = actual.id_empleado_empresa;
+    if (input.idEmpresa !== null) {
+      const emp = await client.query<{ id_empleado_empresa: number }>(
+        `select id_empleado_empresa from "Creditos"."TBL_EMPLEADOS_EMPRESA"
+         where id_empresa = $1 and regexp_replace(v_identificacion, '\\D', '', 'g') = regexp_replace($2, '\\D', '', 'g') limit 1`,
+        [input.idEmpresa, actual.identificacion]);
+      if (!emp.rowCount) throw new SecurityError(`Primero registra al empleado en ${empresaNueva} (Empresas → Empleados) y luego traslada el crédito.`, 400);
+      empleadoNuevo = emp.rows[0].id_empleado_empresa;
+    }
+    // The client left the old employer (OTRO may not mean that): deactivate the old record, keeping its history.
+    let empleadoInactivado = false;
+    if (input.motivo !== 'OTRO' && actual.id_empleado_empresa && (input.idEmpresa === null || actual.id_empleado_empresa !== empleadoNuevo)) {
+      const inact = await client.query(
+        `update "Creditos"."TBL_EMPLEADOS_EMPRESA" set fec_actualizacion = now(), id_estado = (
+           select id_estado from "Creditos"."TBL_ESTADOS" where lower(v_descripcion) in ('inactivo', 'inactiva') order by lower(v_descripcion) = 'inactivo' desc limit 1)
+         where id_empleado_empresa = $1 and id_empresa is distinct from $2
+           and exists (select 1 from "Creditos"."TBL_ESTADOS" where lower(v_descripcion) in ('inactivo', 'inactiva'))`,
+        [actual.id_empleado_empresa, input.idEmpresa]);
+      empleadoInactivado = Boolean(inact.rowCount);
+    }
+    await client.query('update "Creditos"."TBL_CREDITOS" set id_empresa = $1, id_empleado_empresa = $2 where id_credito = $3', [input.idEmpresa, empleadoNuevo, creditoId]);
     const t = await client.query<{ id_traslado: number }>(
       `insert into "Creditos"."TBL_CREDITO_TRASLADOS" (id_credito, id_empresa_anterior, id_empresa_nueva, fecha_efectiva, motivo, observacion, saldo_traslado, id_usuario)
        values ($1, $2, $3, $4, $5, $6, $7, $8) returning id_traslado`,
@@ -69,7 +90,7 @@ export async function trasladarPagaduria(creditoId: number, input: TrasladoInput
       [creditoId, nombreEmpresa(actual.empresa), nombreEmpresa(empresaNueva),
         `Motivo: ${input.motivo}. Fecha efectiva ${input.fechaEfectiva}.${input.observacion?.trim() ? ' ' + input.observacion.trim() : ''}`, usuarioId]);
     await client.query('commit');
-    resultado = { id: t.rows[0].id_traslado, empresaAnterior: actual.empresa, empresaNueva, saldo: Number(actual.saldo) };
+    resultado = { id: t.rows[0].id_traslado, empresaAnterior: actual.empresa, empresaNueva, saldo: Number(actual.saldo), empleadoInactivado };
   } catch (err) {
     await client.query('rollback');
     throw err;
