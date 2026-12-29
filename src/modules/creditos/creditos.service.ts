@@ -1840,7 +1840,8 @@ function construirEvaluacionCredito(input: {
   } else if (docsObligatorios.length) {
     positivos.push('Documentacion obligatoria aprobada.');
   }
-  const salario = input.perfil?.portal_salario ? Number(input.perfil.portal_salario) : input.perfil?.empleado_salario ? Number(input.perfil.empleado_salario) : null;
+  // The pagaduría registry is the source of truth; what the client typed in the portal is only a fallback.
+  const salario = input.perfil?.empleado_salario ? Number(input.perfil.empleado_salario) : input.perfil?.portal_salario ? Number(input.perfil.portal_salario) : null;
   const neto = input.perfil?.portal_neto ? Number(input.perfil.portal_neto) : salario;
   if (!salario && !neto) {
     alertas.push('No hay salario o ingreso neto para estudio financiero.');
