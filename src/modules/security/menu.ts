@@ -28,6 +28,7 @@ export const MENU: ItemMenu[] = [
   contable('plan', 'Plan de cuentas'),
   contable('integracion', 'Integración con Créditos'),
   contable('parametros', 'Parámetros contables'),
+  { codigo: 'cobranza', nombre: 'Cobranza', grupo: 'General', requiere: ['creditos:read'], semilla: 'recaudo:read' },
   { codigo: 'reportes', nombre: 'Reporte de créditos', grupo: 'General', requiere: ['creditos:read'], semilla: 'empresas:read' },
   { codigo: 'solicitudes', nombre: 'Solicitudes', grupo: 'Créditos', requiere: ['creditos:read'], semilla: 'creditos:read' },
   { codigo: 'simulacion', nombre: 'Simulación', grupo: 'Créditos', requiere: ['creditos:read'], semilla: 'creditos:read' },
