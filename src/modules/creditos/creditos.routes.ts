@@ -55,6 +55,7 @@ import {
   recalcularMoraCartera
 } from './creditos.service.js';
 import { env } from '../../config/env.js';
+import { ejecutarAvisos } from '../cobranza/cobranza.avisos.js';
 
 const creditoSchema = z.object({
   idProductoCredito: z.coerce.number().int().positive(),
@@ -208,7 +209,10 @@ export async function creditosRoutes(app: FastifyInstance) {
     if (!env.CRON_SECRET || request.headers.authorization !== `Bearer ${env.CRON_SECRET}`) return reply.code(401).send({ message: 'No autorizado' });
     const resultado = await recalcularMoraCartera();
     request.log.info(resultado, 'Mora diaria recalculada');
-    return resultado;
+    // Collection notices go after the mora is fresh; a failure there must not hide the mora result.
+    const avisos = await ejecutarAvisos(null).catch((err: unknown) => ({ error: err instanceof Error ? err.message : String(err) }));
+    request.log.info(avisos, 'Avisos de cobranza');
+    return { ...resultado, avisos };
   });
 
   app.get('/', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => listCreditos(await lineasDeRequest(request)));

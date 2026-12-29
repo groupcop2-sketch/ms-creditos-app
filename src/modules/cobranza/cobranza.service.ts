@@ -1,6 +1,7 @@
 import { pool } from '../../lib/db.js';
 import { condicionLinea } from '../lineas-negocio/lineas-negocio.js';
 import { SecurityError } from '../security/security.service.js';
+import { DIAS_AVISO_CENTRALES, gastosCobranza, getConfigCobranza } from './cobranza.config.js';
 
 export const CANALES = ['LLAMADA', 'WHATSAPP', 'CORREO', 'VISITA', 'PAGADURIA'] as const;
 export const RESULTADOS = ['PROMESA_PAGO', 'CONTACTADO', 'NO_CONTESTA', 'NUMERO_ERRADO', 'SE_NIEGA', 'REMITIDO_JURIDICO'] as const;
@@ -8,12 +9,12 @@ export type Canal = typeof CANALES[number];
 export type Resultado = typeof RESULTADOS[number];
 
 export type Tramo = 'PREVENTIVA' | 'ADMINISTRATIVA' | 'PREJURIDICA' | 'JURIDICA';
-/** Stage of collection by days past due of the oldest unpaid installment. */
-export function tramoMora(dias: number): Tramo {
-  if (dias <= 30) return 'PREVENTIVA';
-  if (dias <= 60) return 'ADMINISTRATIVA';
-  if (dias <= 90) return 'PREJURIDICA';
-  return 'JURIDICA';
+/** Stage of collection by days past due of the oldest unpaid installment; a credit sent to legal stays there. */
+export function tramoMora(dias: number, limites = { diasPrejuridico: 60, diasJuridico: 90 }, juridico = false): Tramo {
+  if (juridico || dias > limites.diasJuridico) return 'JURIDICA';
+  if (dias > limites.diasPrejuridico) return 'PREJURIDICA';
+  if (dias > 30) return 'ADMINISTRATIVA';
+  return 'PREVENTIVA';
 }
 
 export type EstadoPromesa = 'PENDIENTE' | 'CUMPLIDA' | 'PARCIAL' | 'INCUMPLIDA';
@@ -32,7 +33,7 @@ export function causaMora(resultado: string | null): 'NOVEDAD' | 'NO_DESCONTO' |
 }
 
 let listo: Promise<void> | null = null;
-function ensureTablas() {
+export function ensureTablas() {
   listo ??= pool.query(`
     create table if not exists "Creditos"."TBL_COBRANZA_GESTIONES" (
       id_gestion serial primary key,
@@ -54,18 +55,37 @@ function ensureTablas() {
       id_usuario integer null,
       fec_creacion timestamp without time zone not null default now()
     );
-    create index if not exists ix_cobranza_promesas_fecha on "Creditos"."TBL_COBRANZA_PROMESAS" (fecha_promesa);`)
+    create index if not exists ix_cobranza_promesas_fecha on "Creditos"."TBL_COBRANZA_PROMESAS" (fecha_promesa);
+    create table if not exists "Creditos"."TBL_COBRANZA_JURIDICO" (
+      id_credito integer primary key references "Creditos"."TBL_CREDITOS"(id_credito) on delete cascade,
+      motivo text not null,
+      id_usuario integer null,
+      fec_creacion timestamp without time zone not null default now()
+    );
+    create table if not exists "Creditos"."TBL_COBRANZA_AVISOS" (
+      id_aviso serial primary key,
+      id_credito integer not null references "Creditos"."TBL_CREDITOS"(id_credito) on delete cascade,
+      codigo varchar(30) not null,
+      referencia varchar(40) not null,
+      destino varchar(200) null,
+      enviado boolean not null,
+      detalle text null,
+      id_usuario integer null,
+      fec_creacion timestamp without time zone not null default now(),
+      unique (id_credito, codigo, referencia)
+    );`)
     .then(() => undefined).catch((err) => { listo = null; throw err; });
   return listo;
 }
 
 // shortcut: SQL uses the DB's current_date (UTC); between 7 p.m. and midnight in Bogotá it is already tomorrow. Set the session time zone if it matters.
-const hoyBogota = () => new Date(Date.now() - 5 * 3600_000).toISOString().slice(0, 10);
-const num = (v: unknown) => Number(v ?? 0);
+export const hoyBogota = () => new Date(Date.now() - 5 * 3600_000).toISOString().slice(0, 10);
+export const num = (v: unknown) => Number(v ?? 0);
 
 // Unpaid, past-due installments of disbursed credits. Days counted from the due date (grace days only affect the mora charge).
-const VENCIDAS = `
+export const VENCIDAS = `
   select q.id_credito,
+         min(q.numero_cuota)::int as cuota_mas_antigua,
          max(current_date - q.fecha_vencimiento)::int as dias,
          count(*)::int as cuotas,
          sum(greatest(q.valor_cuota + q.valor_mora - q.valor_pagado, 0)) as vencido,
@@ -81,6 +101,7 @@ const PROMESA_PAGADO = `(select coalesce(sum(p.valor_pago), 0) from "Creditos"."
 /** Every disbursed credit with past-due installments, with its stage, cause and latest collection action. */
 export async function carteraVencida(lineas: number[] | null) {
   await ensureTablas();
+  const cfg = await getConfigCobranza();
   const params: unknown[] = [];
   const r = await pool.query(`
     with v as (${VENCIDAS})
@@ -88,7 +109,7 @@ export async function carteraVencida(lineas: number[] | null) {
            v.dias, v.cuotas, v.vencido, v.mora,
            f.resultado as resultado_archivo, f.detalle as detalle_archivo,
            g.canal, g.resultado, g.fec_creacion as fecha_gestion, to_char(g.proximo_contacto, 'YYYY-MM-DD') as proximo_contacto,
-           u.v_nom_completo as gestor, to_char(pr.fecha_promesa, 'YYYY-MM-DD') as fecha_promesa, pr.valor as valor_promesa
+           u.v_nom_completo as gestor, to_char(pr.fecha_promesa, 'YYYY-MM-DD') as fecha_promesa, pr.valor as valor_promesa, (j.id_credito is not null) as juridico
     from v
     inner join "Creditos"."TBL_CREDITOS" c on c.id_credito = v.id_credito and c.v_estado_solicitud = 'DESEMBOLSADO'
     left join "Creditos"."TBL_EMPRESAS" em on em.id_empresa = c.id_empresa
@@ -100,6 +121,7 @@ export async function carteraVencida(lineas: number[] | null) {
       select * from "Creditos"."TBL_COBRANZA_GESTIONES" g where g.id_credito = c.id_credito
       order by g.fec_creacion desc limit 1) g on true
     left join "Creditos"."TBL_USUARIOS" u on u.id_usuario = g.id_usuario
+    left join "Creditos"."TBL_COBRANZA_JURIDICO" j on j.id_credito = c.id_credito
     left join lateral (
       select * from "Creditos"."TBL_COBRANZA_PROMESAS" pr where pr.id_credito = c.id_credito and pr.fecha_promesa >= current_date
       order by pr.fecha_promesa limit 1) pr on true
@@ -119,7 +141,7 @@ export async function carteraVencida(lineas: number[] | null) {
   const hoy = hoyBogota();
   const creditos = r.rows.map((x) => ({
     creditoId: x.id_credito, consecutivo: x.consecutivo, cliente: x.v_nombre_cliente, identificacion: x.v_identificacion_cliente,
-    empresa: x.empresa, dias: x.dias, tramo: tramoMora(x.dias), cuotas: x.cuotas, vencido: num(x.vencido), mora: num(x.mora),
+    empresa: x.empresa, dias: x.dias, tramo: tramoMora(x.dias, cfg, x.juridico), cuotas: x.cuotas, vencido: num(x.vencido), mora: num(x.mora),
     causa: causaMora(x.resultado_archivo), detalleCausa: x.resultado_archivo === 'NOVEDAD' ? x.detalle_archivo : null,
     ultimaGestion: x.fecha_gestion ? { canal: x.canal, resultado: x.resultado, fecha: x.fecha_gestion, gestor: x.gestor } : null,
     proximoContacto: x.proximo_contacto, gestionHoy: !x.fecha_gestion || (x.proximo_contacto !== null && x.proximo_contacto <= hoy),
@@ -143,6 +165,7 @@ export async function carteraVencida(lineas: number[] | null) {
 /** One credit's collection file: past-due installments, actions and promises. */
 export async function fichaCobranza(creditoId: number) {
   await ensureTablas();
+  const cfg = await getConfigCobranza();
   const c = await pool.query(`
     select c.id_credito, c.consecutivo, c.v_nombre_cliente, c.v_identificacion_cliente, c.v_correo_cliente, c.v_telefono_cliente,
            c.num_plazo, c.v_estado_solicitud, em.v_razon_social as empresa, em.v_contacto_correo as correo_empresa,
@@ -154,7 +177,7 @@ export async function fichaCobranza(creditoId: number) {
   const cr = c.rows[0];
   if (!cr) throw new SecurityError('Crédito no encontrado', 404);
 
-  const [cuotas, saldo, gestiones, promesas, archivo] = await Promise.all([
+  const [cuotas, saldo, gestiones, promesas, archivo, juridico, avisos] = await Promise.all([
     pool.query(`select numero_cuota, to_char(fecha_vencimiento, 'YYYY-MM-DD') as fecha_vencimiento, (current_date - fecha_vencimiento)::int as dias, valor_cuota, valor_mora,
                        valor_pagado, greatest(valor_cuota + valor_mora - valor_pagado, 0) as pendiente
                 from "Creditos"."TBL_CREDITO_CUOTAS" where id_credito = $1 and estado <> 'PAGADA' and fecha_vencimiento < current_date
@@ -168,7 +191,11 @@ export async function fichaCobranza(creditoId: number) {
                 from "Creditos"."TBL_COBRANZA_PROMESAS" pr where pr.id_credito = $1 order by pr.fecha_promesa desc`, [creditoId]),
     pool.query(`select lf.resultado, lf.detalle, l.periodo from "Creditos"."TBL_RECAUDO_LOTE_FILAS" lf
                 inner join "Creditos"."TBL_RECAUDO_LOTES" l on l.id_lote = lf.id_lote and l.estado = 'APLICADO'
-                where lf.id_credito = $1 order by l.periodo desc, l.id_lote desc limit 1`, [creditoId])
+                where lf.id_credito = $1 order by l.periodo desc, l.id_lote desc limit 1`, [creditoId]),
+    pool.query(`select j.motivo, j.fec_creacion, u.v_nom_completo as usuario from "Creditos"."TBL_COBRANZA_JURIDICO" j
+                left join "Creditos"."TBL_USUARIOS" u on u.id_usuario = j.id_usuario where j.id_credito = $1`, [creditoId]),
+    pool.query(`select id_aviso, codigo, referencia, destino, enviado, detalle, fec_creacion from "Creditos"."TBL_COBRANZA_AVISOS"
+                where id_credito = $1 order by fec_creacion desc`, [creditoId])
   ]);
   const hoy = hoyBogota();
   const vencidas = cuotas.rows.map((q) => ({
@@ -177,12 +204,19 @@ export async function fichaCobranza(creditoId: number) {
   }));
   const dias = vencidas.reduce((m, q) => Math.max(m, q.dias), 0);
   const f = archivo.rows[0];
+  const totalVencido = vencidas.reduce((s, q) => s + q.pendiente, 0);
+  const gastos = gastosCobranza(totalVencido, dias, cfg);
+  const centrales = avisos.rows.find((a) => a.codigo === 'AVISO_CENTRALES' && a.enviado);
   return {
     creditoId: cr.id_credito, consecutivo: cr.consecutivo, cliente: cr.v_nombre_cliente, identificacion: cr.v_identificacion_cliente,
     estadoCredito: cr.v_estado_solicitud, empresa: cr.empresa, correoEmpresa: cr.correo_empresa ?? null,
     contacto: { telefono: cr.v_telefono_cliente || cr.telefono_empleado, correo: cr.v_correo_cliente || cr.correo_empleado },
-    dias, tramo: vencidas.length ? tramoMora(dias) : null,
-    totalVencido: vencidas.reduce((s, q) => s + q.pendiente, 0),
+    dias, tramo: vencidas.length || juridico.rowCount ? tramoMora(dias, cfg, !!juridico.rowCount) : null,
+    totalVencido,
+    gastosCobranza: gastos, totalConGastos: totalVencido + gastos,
+    juridico: juridico.rows[0] ? { motivo: juridico.rows[0].motivo, fecha: juridico.rows[0].fec_creacion, usuario: juridico.rows[0].usuario } : null,
+    reportableCentralesDesde: centrales ? new Date(new Date(centrales.fec_creacion).getTime() + DIAS_AVISO_CENTRALES * 86400_000).toISOString().slice(0, 10) : null,
+    avisos: avisos.rows.map((a) => ({ id: a.id_aviso, codigo: a.codigo, referencia: a.referencia, destino: a.destino, enviado: a.enviado, detalle: a.detalle, fecha: a.fec_creacion })),
     saldoCapital: num(saldo.rows[0]?.capital), cuotasPendientes: saldo.rows[0]?.pendientes ?? 0, plazo: cr.num_plazo,
     causa: causaMora(f?.resultado ?? null), detalleCausa: f ? `${f.detalle ?? f.resultado} (archivo ${f.periodo})` : null,
     cuotas: vencidas,
