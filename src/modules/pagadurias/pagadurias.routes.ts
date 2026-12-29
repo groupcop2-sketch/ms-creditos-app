@@ -83,6 +83,7 @@ const empleadoSchema = z.object({
   cargo: z.string().trim().nullable().optional(),
   idTipoContrato: z.coerce.number().int().positive().nullable().optional(),
   salario: z.coerce.number().nonnegative().nullable().optional(),
+  neto: z.coerce.number().nonnegative().nullable().optional(),
   idBanco: z.coerce.number().int().positive().nullable().optional(),
   idTipoCuenta: z.coerce.number().int().positive().nullable().optional(),
   cuentaNomina: z.string().trim().nullable().optional(),

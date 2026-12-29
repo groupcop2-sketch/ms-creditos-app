@@ -3,6 +3,7 @@ import { ensureCreditoEstudiosTable, hasEstudioCredito } from './estudio-credito
 import { assertEtapaAbierta, assertPuedeReabrirValidacion, countSoportesClientePendientes, esEtapaEstudio, normalizeStage } from './soportes-cliente.js';
 import { ensureEgresosSchema, formatNumeroEgreso } from './egresos.js';
 import { ensureGiros, prepararGirosTx, type DestinoCompra } from './compras-cartera-desembolso.js';
+import { ensureEmpleadoNeto } from '../pagadurias/pagadurias.service.js';
 import { condicionLinea, ensureLineasNegocio, inversionistaEnLineaSql } from '../lineas-negocio/lineas-negocio.js';
 import { notificarEtapaAprobadaCliente, notificarPlanPagosCliente, notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
 import { assertAprobacionEmpresa, esVisacion } from './visacion.js';
@@ -338,6 +339,7 @@ interface PerfilClienteCreditoRow {
   empleado_nombre: string | null;
   empleado_cargo: string | null;
   empleado_salario: string | null;
+  empleado_neto: string | null;
   empleado_banco: string | null;
   empleado_tipo_cuenta: string | null;
   empleado_cuenta_nomina: string | null;
@@ -1845,7 +1847,7 @@ function construirEvaluacionCredito(input: {
   }
   // The pagaduría registry is the source of truth; what the client typed in the portal is only a fallback.
   const salario = input.perfil?.empleado_salario ? Number(input.perfil.empleado_salario) : input.perfil?.portal_salario ? Number(input.perfil.portal_salario) : null;
-  const neto = input.perfil?.portal_neto ? Number(input.perfil.portal_neto) : salario;
+  const neto = input.perfil?.empleado_neto ? Number(input.perfil.empleado_neto) : input.perfil?.portal_neto ? Number(input.perfil.portal_neto) : salario;
   if (!salario && !neto) {
     alertas.push('No hay salario o ingreso neto para estudio financiero.');
     puntaje -= 15;
@@ -2067,6 +2069,7 @@ export async function getCreditoExpediente(creditoId: number) {
        limit 1`,
       [creditoId]
     );
+    await ensureEmpleadoNeto();
     const perfil = await client.query<PerfilClienteCreditoRow>(
       `select
         cp.id_cliente_portal,
@@ -2083,6 +2086,7 @@ export async function getCreditoExpediente(creditoId: number) {
         emp.v_nombre_completo as empleado_nombre,
         emp.v_cargo as empleado_cargo,
         emp.val_salario as empleado_salario,
+        emp.val_neto as empleado_neto,
         b.des_banco as empleado_banco,
         tcu.des_tipo_cuenta as empleado_tipo_cuenta,
         emp.v_cuenta_nomina as empleado_cuenta_nomina,
@@ -2296,6 +2300,8 @@ export async function getCreditoExpediente(creditoId: number) {
         }))
       })),
       perfilCliente: perfil.rows[0] ? {
+        // What reaches the client each month: the pagaduría's figure wins over what the client typed in the portal.
+        netoEstimado: perfil.rows[0].empleado_neto ? Number(perfil.rows[0].empleado_neto) : perfil.rows[0].portal_neto ? Number(perfil.rows[0].portal_neto) : null,
         portal: {
           id: perfil.rows[0].id_cliente_portal,
           nombre: perfil.rows[0].portal_nombre,
@@ -2313,6 +2319,7 @@ export async function getCreditoExpediente(creditoId: number) {
           nombre: perfil.rows[0].empleado_nombre,
           cargo: perfil.rows[0].empleado_cargo,
           salario: perfil.rows[0].empleado_salario ? Number(perfil.rows[0].empleado_salario) : null,
+          neto: perfil.rows[0].empleado_neto ? Number(perfil.rows[0].empleado_neto) : null,
           banco: perfil.rows[0].empleado_banco,
           tipoCuenta: perfil.rows[0].empleado_tipo_cuenta,
           cuentaNomina: perfil.rows[0].empleado_cuenta_nomina,

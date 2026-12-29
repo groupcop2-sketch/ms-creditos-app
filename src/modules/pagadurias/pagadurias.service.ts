@@ -71,6 +71,8 @@ export interface CreateEmpleadoInput {
   cargo?: string | null;
   idTipoContrato?: number | null;
   salario?: number | null;
+  /** Net pay that reaches the employee each month (after payroll deductions), as the pagaduría reports it. */
+  neto?: number | null;
   idBanco?: number | null;
   idTipoCuenta?: number | null;
   cuentaNomina?: string | null;
@@ -148,6 +150,7 @@ interface EmpleadoRow {
   id_tipo_contrato: number | null;
   tipo_contrato: string | null;
   val_salario: string | null;
+  val_neto?: string | null;
   id_banco: number | null;
   banco: string | null;
   id_tipo_cuenta: number | null;
@@ -206,6 +209,15 @@ async function getInactiveStateId(client: Queryable = pool) {
   }
 
   return result.rows[0].id_estado;
+}
+
+let netoListo: Promise<void> | null = null;
+/** Adds the net-pay column once per process; ALTER only runs when it is really missing (it locks the table). */
+export function ensureEmpleadoNeto() {
+  netoListo ??= pool.query(`select 1 from information_schema.columns where table_schema = 'Creditos' and table_name = 'TBL_EMPLEADOS_EMPRESA' and column_name = 'val_neto'`)
+    .then(async (r) => { if (!r.rowCount) await pool.query('alter table "Creditos"."TBL_EMPLEADOS_EMPRESA" add column if not exists val_neto numeric(18,2) null'); })
+    .catch((err) => { netoListo = null; throw err; });
+  return netoListo;
 }
 
 async function ensureEmpresaCalendarioColumns(client: ClientLike) {
@@ -373,6 +385,7 @@ function mapEmpleado(row: EmpleadoRow) {
     idTipoContrato: row.id_tipo_contrato,
     tipoContrato: row.tipo_contrato,
     salario: row.val_salario ? Number(row.val_salario) : null,
+    neto: row.val_neto ? Number(row.val_neto) : null,
     idBanco: row.id_banco,
     banco: row.banco,
     idTipoCuenta: row.id_tipo_cuenta,
@@ -670,6 +683,7 @@ export async function updateEmpresaEstado(empresaId: number, activo: boolean) {
 }
 
 export async function listEmpleadosEmpresa(empresaId: number) {
+  await ensureEmpleadoNeto();
   return withClient(async (client) => {
     const result = await client.query<EmpleadoRow>(
       `select emp.*, coalesce(est.v_descripcion, 'Sin estado') as estado,
@@ -699,6 +713,7 @@ export async function createEmpleadoEmpresa(empresaId: number, input: CreateEmpl
 }
 
 async function createEmpleadoEmpresaWithClient(client: ClientLike, empresaId: number, input: CreateEmpleadoInput) {
+  await ensureEmpleadoNeto();
   const empresa = await client.query('select 1 from "Creditos"."TBL_EMPRESAS" where id_empresa = $1 limit 1', [empresaId]);
   if (!empresa.rowCount) {
     throw new SecurityError('Empresa no encontrada', 404);
@@ -717,13 +732,13 @@ async function createEmpleadoEmpresaWithClient(client: ClientLike, empresaId: nu
       v_primer_apellido, v_segundo_apellido, v_nombre_completo, v_correo, v_telefono,
       v_cargo, id_tipo_contrato, val_salario, id_banco, id_tipo_cuenta, v_cuenta_nomina,
       ind_tiene_embargos, id_estado_civil, num_personas_cargo, id_tipo_vivienda,
-      fec_ingreso, id_estado
+      fec_ingreso, id_estado, val_neto
     ) values (
       $1, $2, $3, $4, $5,
       $6, $7, $8, $9, $10,
       $11, $12, $13, $14, $15, $16,
       $17, $18, $19, $20,
-      $21, $22
+      $21, $22, $26
     )
     on conflict (id_empresa, v_identificacion) do update set
       id_tip_identificacion = coalesce(excluded.id_tip_identificacion, e.id_tip_identificacion),
@@ -737,6 +752,7 @@ async function createEmpleadoEmpresaWithClient(client: ClientLike, empresaId: nu
       v_cargo = coalesce(excluded.v_cargo, e.v_cargo),
       id_tipo_contrato = coalesce(excluded.id_tipo_contrato, e.id_tipo_contrato),
       val_salario = coalesce(excluded.val_salario, e.val_salario),
+      val_neto = coalesce(excluded.val_neto, e.val_neto),
       id_banco = coalesce(excluded.id_banco, e.id_banco),
       id_tipo_cuenta = coalesce(excluded.id_tipo_cuenta, e.id_tipo_cuenta),
       v_cuenta_nomina = coalesce(excluded.v_cuenta_nomina, e.v_cuenta_nomina),
@@ -774,7 +790,8 @@ async function createEmpleadoEmpresaWithClient(client: ClientLike, empresaId: nu
       stateId,
       input.tieneEmbargos ?? null,
       nullableNumber(input.personasCargo),
-      input.idEstado ?? null
+      input.idEstado ?? null,
+      nullableNumber(input.neto)
     ]
   );
 
@@ -782,6 +799,7 @@ async function createEmpleadoEmpresaWithClient(client: ClientLike, empresaId: nu
 }
 
 export async function updateEmpleadoEmpresa(empresaId: number, empleadoId: number, input: CreateEmpleadoInput) {
+  await ensureEmpleadoNeto();
   const duplicado = await pool.query(
     'select 1 from "Creditos"."TBL_EMPLEADOS_EMPRESA" where id_empresa = $1 and v_identificacion = $2 and id_empleado_empresa <> $3',
     [empresaId, normalizeText(input.identificacion), empleadoId]
@@ -791,7 +809,7 @@ export async function updateEmpleadoEmpresa(empresaId: number, empleadoId: numbe
     `update "Creditos"."TBL_EMPLEADOS_EMPRESA" set
        id_tip_identificacion = $3, v_identificacion = $4, v_primer_nombre = $5, v_segundo_nombre = $6, v_primer_apellido = $7, v_segundo_apellido = $8,
        v_nombre_completo = $9, v_correo = $10, v_telefono = $11, v_cargo = $12, id_tipo_contrato = $13, val_salario = $14, id_banco = $15, id_tipo_cuenta = $16,
-       v_cuenta_nomina = $17, ind_tiene_embargos = $18, id_estado_civil = $19, num_personas_cargo = $20, id_tipo_vivienda = $21, fec_ingreso = $22, fec_actualizacion = now()
+       v_cuenta_nomina = $17, ind_tiene_embargos = $18, id_estado_civil = $19, num_personas_cargo = $20, id_tipo_vivienda = $21, fec_ingreso = $22, val_neto = $23, fec_actualizacion = now()
      where id_empresa = $1 and id_empleado_empresa = $2`,
     [
       empresaId, empleadoId, input.idTipoIdentificacion ?? null, normalizeText(input.identificacion), normalizeText(input.primerNombre),
@@ -799,7 +817,7 @@ export async function updateEmpleadoEmpresa(empresaId: number, empleadoId: numbe
       [input.primerNombre, input.segundoNombre, input.primerApellido, input.segundoApellido].map((x) => x?.trim()).filter(Boolean).join(' '),
       nullableText(input.correo), nullableText(input.telefono), nullableText(input.cargo), input.idTipoContrato ?? null, nullableNumber(input.salario),
       input.idBanco ?? null, input.idTipoCuenta ?? null, nullableText(input.cuentaNomina), Boolean(input.tieneEmbargos), input.idEstadoCivil ?? null,
-      nullableNumber(input.personasCargo) ?? 0, input.idTipoVivienda ?? null, input.fechaIngreso || null
+      nullableNumber(input.personasCargo) ?? 0, input.idTipoVivienda ?? null, input.fechaIngreso || null, nullableNumber(input.neto)
     ]
   );
   if (!result.rowCount) throw new SecurityError('Empleado no encontrado', 404);
