@@ -2,6 +2,7 @@ import { calcularProducto, type AtributoCalculo } from './calculo-producto.js';
 import { ensureCreditoEstudiosTable, hasEstudioCredito } from './estudio-credito.js';
 import { assertEtapaAbierta, assertPuedeReabrirValidacion, countSoportesClientePendientes, esEtapaEstudio, normalizeStage } from './soportes-cliente.js';
 import { ensureEgresosSchema, formatNumeroEgreso } from './egresos.js';
+import { ensureGiros, prepararGirosTx, type DestinoCompra } from './compras-cartera-desembolso.js';
 import { condicionLinea, ensureLineasNegocio, inversionistaEnLineaSql } from '../lineas-negocio/lineas-negocio.js';
 import { notificarEtapaAprobadaCliente, notificarPlanPagosCliente, notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
 import { assertAprobacionEmpresa, esVisacion } from './visacion.js';
@@ -408,6 +409,8 @@ export interface RegistrarDesembolsoInput {
   idCuentaEgreso?: number | null;
   fechaConsignacion?: string | null;
   observacion?: string | null;
+  /** Mixto / compra de cartera: how each debt is paid (transfer to the entity or cruce with our own credit). */
+  compras?: DestinoCompra[] | null;
   usuarioId?: number | null;
 }
 
@@ -3112,6 +3115,7 @@ export async function registrarLiquidacionDefinitiva(creditoId: number, input: R
 }
 export async function registrarDesembolso(creditoId: number, input: RegistrarDesembolsoInput) {
   await ensureEgresos();
+  await ensureGiros();
   return withClient(async (client) => {
     await client.query('begin');
 
@@ -3125,9 +3129,6 @@ export async function registrarDesembolso(creditoId: number, input: RegistrarDes
         throw new SecurityError('El valor desembolsado debe ser mayor a cero', 400);
       }
       if (!input.fechaDesembolso) throw new SecurityError('La fecha de desembolso es obligatoria', 400);
-      if (!input.bancoDestino?.trim()) throw new SecurityError('El banco destino es obligatorio para desembolso', 400);
-      if (!input.tipoCuenta?.trim()) throw new SecurityError('El tipo de cuenta destino es obligatorio para desembolso', 400);
-      if (!input.numeroCuenta?.trim()) throw new SecurityError('El numero de cuenta destino es obligatorio para desembolso', 400);
       if (!input.idCuentaEgreso) throw new SecurityError('Selecciona el medio de pago (cuenta de la empresa)', 400);
       const cuentaEgreso = await client.query<{ banco: string; tipo_cuenta: string; numero_cuenta: string }>(
         'select banco, tipo_cuenta, numero_cuenta from "Creditos"."TBL_CUENTAS_EGRESO" where id_cuenta_egreso = $1 and activo',
@@ -3150,6 +3151,15 @@ export async function registrarDesembolso(creditoId: number, input: RegistrarDes
       const valorLiquidado = Number(liquidacionFinal.rows[0].valor_desembolso);
       if (Math.abs(roundMoney(input.valorDesembolso) - roundMoney(valorLiquidado)) > 1) {
         throw new SecurityError('El valor a desembolsar debe coincidir con la liquidacion definitiva: ' + roundMoney(valorLiquidado), 400);
+      }
+      const destinos = input.compras ?? [];
+      for (const d of destinos) if (d.tipo === 'CRUCE' && d.idCreditoCruce) await recalcularMoraCredito(client, d.idCreditoCruce);
+      const reparto = await prepararGirosTx(client, creditoId, roundMoney(input.valorDesembolso), destinos);
+      // The client's account is only needed when part of the money goes to the client.
+      if (reparto.efectivo > 0) {
+        if (!input.bancoDestino?.trim()) throw new SecurityError('El banco destino es obligatorio para desembolso', 400);
+        if (!input.tipoCuenta?.trim()) throw new SecurityError('El tipo de cuenta destino es obligatorio para desembolso', 400);
+        if (!input.numeroCuenta?.trim()) throw new SecurityError('El numero de cuenta destino es obligatorio para desembolso', 400);
       }
       if (input.idInversion) {
         const valorFondeo = input.valorFondeo ?? input.valorDesembolso;
@@ -3231,6 +3241,35 @@ export async function registrarDesembolso(creditoId: number, input: RegistrarDes
         ]
       );
 
+      const idDesembolso = desembolsoCreado.rows[0].id_credito_desembolso;
+      const consecutivo = credito.rows[0].consecutivo;
+      const detalleGiros: string[] = [];
+      const insertGiro = (g: { idCompra: number | null; tipo: string; beneficiario: string; banco?: string | null; tipoCuenta?: string | null; numeroCuenta?: string | null; valor: number; numeroEgreso?: string | null; idCreditoCruce?: number | null; idPago?: number | null }) =>
+        client.query(
+          `insert into "Creditos"."TBL_CREDITO_DESEMBOLSO_GIROS" (id_credito_desembolso, id_compra_cartera, tipo, beneficiario, banco, tipo_cuenta, numero_cuenta, valor, numero_egreso, id_credito_cruce, id_credito_pago)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [idDesembolso, g.idCompra, g.tipo, g.beneficiario.slice(0, 160), g.banco ?? null, g.tipoCuenta ?? null, g.numeroCuenta ?? null, roundMoney(g.valor), g.numeroEgreso ?? null, g.idCreditoCruce ?? null, g.idPago ?? null]);
+      for (const g of reparto.giros) {
+        if (g.tipo === 'CRUCE') {
+          // No money leaves: the new credit cancels our old one through a payment applied to it.
+          const pago = await aplicarPagoCreditoTx(client, g.credito.id, {
+            fechaPago: input.fechaDesembolso, valorPago: g.valor, medioPago: 'CRUCE COMPRA DE CARTERA', referenciaPago: consecutivo,
+            tipoRecaudo: 'COMPRA_CARTERA', observacion: `Cancelado con el desembolso de ${consecutivo}`, usuarioId: input.usuarioId
+          });
+          await insertGiro({ idCompra: g.compra.id, tipo: 'CRUCE', beneficiario: g.beneficiario, valor: g.valor, idCreditoCruce: g.credito.id, idPago: pago.pagoId });
+          detalleGiros.push(`cruce que cancela ${g.credito.consecutivo} por ${g.valor}`);
+        } else {
+          const n = await client.query<{ n: string }>(`select nextval('"Creditos".seq_comprobante_egreso') as n`);
+          const ce = formatNumeroEgreso(Number(n.rows[0].n));
+          await insertGiro({ idCompra: g.compra.id, tipo: 'ENTIDAD', beneficiario: g.beneficiario, banco: g.banco, tipoCuenta: g.tipoCuenta, numeroCuenta: g.numeroCuenta, valor: g.valor, numeroEgreso: ce });
+          detalleGiros.push(`${ce} a ${g.beneficiario} por ${g.valor}`);
+        }
+      }
+      if (reparto.giros.length && reparto.efectivo > 0) {
+        await insertGiro({ idCompra: null, tipo: 'CLIENTE', beneficiario: credito.rows[0].v_nombre_cliente ?? 'Cliente', banco: input.bancoDestino, tipoCuenta: input.tipoCuenta, numeroCuenta: input.numeroCuenta, valor: reparto.efectivo, numeroEgreso });
+        detalleGiros.push(`${numeroEgreso} al cliente por ${reparto.efectivo}`);
+      }
+
       await client.query(
         `update "Creditos"."TBL_CREDITOS"
          set v_estado_solicitud = 'DESEMBOLSADO',
@@ -3272,7 +3311,7 @@ export async function registrarDesembolso(creditoId: number, input: RegistrarDes
         'DESEMBOLSO_REGISTRADO',
         credito.rows[0].estado,
         'DESEMBOLSADO',
-        `Egreso ${numeroEgreso} por ${roundMoney(input.valorDesembolso)} desde ${medioPago}${input.observacion?.trim() ? ` · ${input.observacion.trim()}` : ''}`,
+        `Egreso ${numeroEgreso} por ${roundMoney(input.valorDesembolso)} desde ${medioPago}${detalleGiros.length ? ` (${detalleGiros.join('; ')})` : ''}${input.observacion?.trim() ? ` · ${input.observacion.trim()}` : ''}`,
         input.usuarioId
       );
 
@@ -3483,6 +3522,12 @@ export async function anularDesembolsoCredito(desembolsoId: number, input: Anula
       if (row.estado_desembolso === 'ANULADO') throw new SecurityError('Este desembolso ya esta anulado', 400);
       const pagos = await client.query<{ total: string }>(`select count(*)::int as total from "Creditos"."TBL_CREDITO_PAGOS" where id_credito = $1 and estado_pago <> 'REVERSADO'`, [row.id_credito]);
       if (Number(pagos.rows[0]?.total ?? 0) > 0) throw new SecurityError('No puedes anular el desembolso porque ya existen pagos aplicados', 400);
+      // Undo the cruces: the old credits get their balance back.
+      await ensureGiros();
+      const cruces = await client.query<{ id_credito_pago: number }>(
+        `select id_credito_pago from "Creditos"."TBL_CREDITO_DESEMBOLSO_GIROS" where id_credito_desembolso = $1 and tipo = 'CRUCE' and estado <> 'ANULADO' and id_credito_pago is not null`, [desembolsoId]);
+      for (const c of cruces.rows) await reversarPagoCreditoTx(client, c.id_credito_pago, { observacion: `Anulación del desembolso ${row.numero_egreso ?? desembolsoId}`, usuarioId: input.usuarioId });
+      await client.query(`update "Creditos"."TBL_CREDITO_DESEMBOLSO_GIROS" set estado = 'ANULADO' where id_credito_desembolso = $1`, [desembolsoId]);
       const saldo = await client.query<{ saldo: string }>('select coalesce(sum(valor_cuota + valor_mora - valor_pagado), 0)::numeric as saldo from "Creditos"."TBL_CREDITO_CUOTAS" where id_credito = $1', [row.id_credito]);
       const valorReverso = roundMoney(Number(saldo.rows[0]?.saldo ?? row.valor_desembolso));
       await client.query('delete from "Creditos"."TBL_CREDITO_CUOTAS" where id_credito = $1', [row.id_credito]);

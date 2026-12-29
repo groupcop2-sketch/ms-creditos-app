@@ -11,6 +11,7 @@ import { anularDocumentoAdicional, getDocumentoAdicionalArchivo, listDocumentosA
 import { ensurePermisosEtapa, requirePermisoEtapa } from './permisos-etapa.js';
 import { TIPOS_CERTIFICADO } from './certificados.js';
 import { listTraslados, MOTIVOS_TRASLADO, trasladarPagaduria } from './traslados.js';
+import { planComprasCartera } from './compras-cartera-desembolso.js';
 import { guardarCuentaEgreso, listCuentasEgreso, siguienteNumeroEgreso } from './egresos.js';
 import {
   enviarCartaVisacion, getAprobacionEmpresa, getAprobacionEmpresaArchivo, getDatosVisacion, getVisacionPdf, listVisaciones,
@@ -130,7 +131,15 @@ const desembolsoSchema = z.object({
   comprobantePago: z.string().trim().nullable().optional(),
   idCuentaEgreso: z.coerce.number().int().positive().nullable().optional(),
   fechaConsignacion: z.string().trim().nullable().optional(),
-  observacion: z.string().trim().nullable().optional()
+  observacion: z.string().trim().nullable().optional(),
+  compras: z.array(z.object({
+    idCompraCartera: z.coerce.number().int().positive(),
+    tipo: z.enum(['ENTIDAD', 'CRUCE']),
+    banco: z.string().trim().max(120).nullable().optional(),
+    tipoCuenta: z.string().trim().max(40).nullable().optional(),
+    numeroCuenta: z.string().trim().max(60).nullable().optional(),
+    idCreditoCruce: z.coerce.number().int().positive().nullable().optional()
+  })).max(20).nullable().optional()
 });
 
 const cuentaEgresoSchema = z.object({
@@ -410,6 +419,11 @@ export async function creditosRoutes(app: FastifyInstance) {
     const body = decisionSchema.parse(request.body);
     const user = request.user as JwtUserPayload | undefined;
     return decideCredito(params.id, { ...body, usuarioId: user?.sub ? Number(user.sub) : null });
+  });
+
+  app.get('/:id/desembolso/compras-cartera', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    return planComprasCartera(params.id);
   });
 
   app.post('/:id/desembolso', { preHandler: [app.authenticate, requirePermission('creditos:create'), requirePermisoEtapa('creditos:etapa-desembolso')] }, async (request) => {
