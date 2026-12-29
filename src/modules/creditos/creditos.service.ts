@@ -2448,6 +2448,16 @@ export async function updateCreditoEtapa(etapaId: number, input: UpdateCreditoEt
         if (isDisbursementStage(etapa.etapa)) {
           await ensureCreditoDesembolsosTable(client);
           await ensureCreditoFondeoTable(client);
+          // The egreso comes first: confirming it is what assigns the fondeo, so it gets the clearer message.
+          const desembolso = await client.query<{ total: string }>(
+            `select count(*)::int as total
+             from "Creditos"."TBL_CREDITO_DESEMBOLSOS"
+             where id_credito = $1 and estado_desembolso <> 'ANULADO'`,
+            [etapa.id_credito]
+          );
+          if (Number(desembolso.rows[0]?.total ?? 0) === 0) {
+            throw new SecurityError('Antes de aprobar el desembolso registra la liquidación definitiva y luego "Confirmar egreso" (ahí se asigna el fondeo)', 400);
+          }
           const fondeo = await client.query<{ total: string; valor: string }>(
             `select count(*)::int as total, coalesce(sum(valor_asignado), 0)::numeric as valor
              from "Creditos"."TBL_CREDITO_FONDEO"
@@ -2456,15 +2466,6 @@ export async function updateCreditoEtapa(etapaId: number, input: UpdateCreditoEt
           );
           if (Number(fondeo.rows[0]?.total ?? 0) === 0) {
             throw new SecurityError('Antes de aprobar desembolso debes asignar el fondeo de uno o varios inversionistas', 400);
-          }
-          const desembolso = await client.query<{ total: string }>(
-            `select count(*)::int as total
-             from "Creditos"."TBL_CREDITO_DESEMBOLSOS"
-             where id_credito = $1`,
-            [etapa.id_credito]
-          );
-          if (Number(desembolso.rows[0]?.total ?? 0) === 0) {
-            throw new SecurityError('Antes de aprobar desembolso debes registrar la transferencia o pago realizado', 400);
           }
         }
       }
@@ -2533,7 +2534,8 @@ export async function updateCreditoEtapa(etapaId: number, input: UpdateCreditoEt
       if (avisaCliente) {
         await notificarRechazoCliente({
           creditoId: etapa.id_credito,
-          que: `la etapa ${isApprovalStage(etapa.etapa) ? 'Visación' : etapa.etapa}`,
+          // Rejecting a stage rejects the whole credit: say so, or the client reads it as a single step.
+          que: nextState === 'RECHAZADA' ? `el crédito, en la etapa ${isApprovalStage(etapa.etapa) ? 'Visación' : etapa.etapa},` : `la etapa ${isApprovalStage(etapa.etapa) ? 'Visación' : etapa.etapa}`,
           resultado: nextState === 'DEVUELTA' ? 'DEVUELTO' : 'RECHAZADO',
           motivo: input.observacion!.trim(),
           usuarioId: input.usuarioId
