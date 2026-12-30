@@ -252,7 +252,7 @@ export async function portalRoutes(app: FastifyInstance) {
     const user = request.user as unknown as PortalJwtPayload;
     const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
     const body = z.object({
-      tipo: z.enum(['CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO', 'CERTIFICADO_COMPRA_CARTERA', 'CERTIFICADO_BANCARIO']),
+      tipo: z.enum(['CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO', 'CERTIFICADO_COMPRA_CARTERA', 'CERTIFICADO_BANCARIO', 'VOLANTE_PAGO']),
       idCompraCartera: z.coerce.number().int().positive().nullish(),
       archivo: z.object({ nombre: z.string().min(1).max(240), mimeType: z.string().min(3).max(120), base64: z.string().min(10) })
     }).parse(request.body);

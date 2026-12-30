@@ -16,7 +16,7 @@ export const MENU: ItemMenu[] = [
   { codigo: 'dashboard', nombre: 'Dashboard', grupo: 'General', requiere: [], semilla: 'empresas:read' },
   { codigo: 'aliados', nombre: 'Aliados', grupo: 'General', requiere: ['aliados:read'], semilla: 'aliados:read' },
   { codigo: 'comerciales', nombre: 'Comerciales', grupo: 'General', requiere: ['comerciales:read', 'libranzeras:read'], semilla: 'comerciales:read' },
-  { codigo: 'empresas', nombre: 'Empresas', grupo: 'General', requiere: ['empresas:read', 'empresas:employees:read'], semilla: 'empresas:read' },
+  { codigo: 'empresas', nombre: 'Pagadurías', grupo: 'General', requiere: ['empresas:read', 'empresas:employees:read'], semilla: 'empresas:read' },
   { codigo: 'socios', nombre: 'Socios', grupo: 'General', requiere: ['socios:read', 'socios:investments:read'], semilla: 'socios:read' },
   { codigo: 'recaudo', nombre: 'Pagos y facturación', grupo: 'General', requiere: ['recaudo:read'], semilla: 'recaudo:read' },
   contable('comprobantes', 'Comprobantes'),

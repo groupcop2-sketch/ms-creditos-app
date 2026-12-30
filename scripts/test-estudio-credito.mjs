@@ -45,17 +45,18 @@ test('modalidad: efectivo, compra de cartera y mixto', () => {
 
 import { calcularFaltantes } from '../src/modules/creditos/soportes-cliente.ts';
 
-test('faltantes: identidad siempre y un certificado por deuda', () => {
-  assert.equal(calcularFaltantes([], []).length, 3);
+test('faltantes: identidad y volante siempre y un certificado por deuda', () => {
+  assert.equal(calcularFaltantes([], []).length, 4);
   const f = calcularFaltantes([{ id: 7 }], [{ tipo: 'CEDULA_FRENTE', idCompraCartera: null }]);
   assert.deepEqual(f, [
     { tipo: 'CEDULA_REVERSO', idCompraCartera: null },
     { tipo: 'FOTO_ROSTRO', idCompraCartera: null },
+    { tipo: 'VOLANTE_PAGO', idCompraCartera: null },
     { tipo: 'CERTIFICADO_COMPRA_CARTERA', idCompraCartera: 7 }
   ]);
   assert.equal(calcularFaltantes([{ id: 7 }], [
     { tipo: 'CEDULA_FRENTE', idCompraCartera: null }, { tipo: 'CEDULA_REVERSO', idCompraCartera: null },
-    { tipo: 'FOTO_ROSTRO', idCompraCartera: null }, { tipo: 'CERTIFICADO_COMPRA_CARTERA', idCompraCartera: 7 }
+    { tipo: 'FOTO_ROSTRO', idCompraCartera: null }, { tipo: 'VOLANTE_PAGO', idCompraCartera: null }, { tipo: 'CERTIFICADO_COMPRA_CARTERA', idCompraCartera: 7 }
   ]).length, 0);
   assert.deepEqual(calcularFaltantes([], [], true).at(-1), { tipo: 'CERTIFICADO_BANCARIO', idCompraCartera: null });
 });
@@ -106,4 +107,12 @@ test('permiso por etapa: cada etapa del flujo tiene su permiso', () => {
 test('consecutivo de egreso con 6 digitos', () => {
   assert.equal(formatNumeroEgreso(1), 'CE-000001');
   assert.equal(formatNumeroEgreso(1061), 'CE-001061');
+});
+
+import { puedeRechazarse } from '../src/modules/creditos/rechazo-credito.ts';
+
+test('rechazar credito: solo mientras no este desembolsado ni cerrado', () => {
+  assert.equal(puedeRechazarse('EN_APROBACION'), true);
+  assert.equal(puedeRechazarse(null), true);
+  for (const estado of ['DESEMBOLSADO', 'pagado', 'RECHAZADO', 'ANULADO']) assert.equal(puedeRechazarse(estado), false);
 });

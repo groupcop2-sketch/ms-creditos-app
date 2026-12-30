@@ -586,7 +586,8 @@ export async function listPortalProductosCredito() {
       ) as tasa_mensual
      from "Creditos"."TBL_PRODUCTOS_CREDITO" p
      inner join "Creditos"."TBL_TIPOS_CREDITO" tc on tc.id_tipo_credito = p.id_tipo_credito
-     order by tasa_mensual desc nulls last, p.nombre`
+     -- Libranza first: the portal preselects the first product and most clients come for libranza.
+     order by case when upper(p.nombre) = 'LIBRANZA' then 0 when upper(p.nombre) like '%LIBRANZA%' then 1 else 2 end, tasa_mensual desc nulls last, p.nombre`
   );
 
   return result.rows.map((row: unknown) => {

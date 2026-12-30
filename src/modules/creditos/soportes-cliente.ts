@@ -4,7 +4,7 @@ import { pool } from '../../lib/db.js';
 import { SecurityError } from '../security/security.service.js';
 
 export type ModalidadDesembolso = 'EFECTIVO' | 'COMPRA_CARTERA' | 'MIXTO';
-export type TipoSoporte = 'CEDULA_FRENTE' | 'CEDULA_REVERSO' | 'FOTO_ROSTRO' | 'CERTIFICADO_COMPRA_CARTERA' | 'CERTIFICADO_BANCARIO';
+export type TipoSoporte = 'CEDULA_FRENTE' | 'CEDULA_REVERSO' | 'FOTO_ROSTRO' | 'CERTIFICADO_COMPRA_CARTERA' | 'CERTIFICADO_BANCARIO' | 'VOLANTE_PAGO';
 
 export type ArchivoBase64 = { nombre: string; mimeType: string; base64: string };
 export type CompraCarteraInput = { entidad: string; valor: number; archivo: ArchivoBase64 };
@@ -171,12 +171,13 @@ export async function assertEtapaAbierta(creditoId: number, match: (key: string)
   }
 }
 
-const IDENTIDAD: TipoSoporte[] = ['CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO'];
+// Always required: identity plus the latest payslip (volante de pago), which backs the declared salary and net pay.
+const OBLIGATORIOS: TipoSoporte[] = ['CEDULA_FRENTE', 'CEDULA_REVERSO', 'FOTO_ROSTRO', 'VOLANTE_PAGO'];
 
-/** Required slots without any uploaded file: identity files, bank certificate (when required) and one certificate per debt. */
+/** Required slots without any uploaded file: identity files, payslip, bank certificate (when required) and one certificate per debt. */
 export function calcularFaltantes(compras: { id: number }[], soportes: { tipo: TipoSoporte; idCompraCartera: number | null }[], requiereBancario = false) {
   const faltantes: Array<{ tipo: TipoSoporte; idCompraCartera: number | null }> = [];
-  for (const tipo of requiereBancario ? [...IDENTIDAD, 'CERTIFICADO_BANCARIO' as const] : IDENTIDAD) {
+  for (const tipo of requiereBancario ? [...OBLIGATORIOS, 'CERTIFICADO_BANCARIO' as const] : OBLIGATORIOS) {
     if (!soportes.some((item) => item.tipo === tipo)) faltantes.push({ tipo, idCompraCartera: null });
   }
   for (const compra of compras) {

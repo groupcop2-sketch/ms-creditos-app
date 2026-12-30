@@ -12,6 +12,7 @@ import { ensurePermisosEtapa, requirePermisoEtapa } from './permisos-etapa.js';
 import { TIPOS_CERTIFICADO } from './certificados.js';
 import { listTraslados, MOTIVOS_TRASLADO, trasladarPagaduria } from './traslados.js';
 import { planComprasCartera } from './compras-cartera-desembolso.js';
+import { rechazarCredito } from './rechazo-credito.js';
 import { guardarCuentaEgreso, listCuentasEgreso, siguienteNumeroEgreso } from './egresos.js';
 import {
   enviarCartaVisacion, getAprobacionEmpresa, getAprobacionEmpresaArchivo, getDatosVisacion, getVisacionPdf, listVisaciones,
@@ -29,6 +30,7 @@ import {
   getCreditoDocumentoArchivo,
   getCreditoPagoSoporteArchivo,
   getCreditoExpediente,
+  editarResumenCredito,
   getCertificadosCredito,
   getCondicionesCredito,
   simularPropuestaCredito,
@@ -419,6 +421,29 @@ export async function creditosRoutes(app: FastifyInstance) {
     const body = decisionSchema.parse(request.body);
     const user = request.user as JwtUserPayload | undefined;
     return decideCredito(params.id, { ...body, usuarioId: user?.sub ? Number(user.sub) : null });
+  });
+
+  // Staff edit of product, amount and term; the API recalculates rate and installment.
+  app.put('/:id/resumen', { preHandler: [app.authenticate, requirePermission('creditos:update')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const body = z.object({
+      idProductoCredito: z.coerce.number().int().positive(),
+      monto: z.coerce.number().positive().max(1e12),
+      plazo: z.coerce.number().int().positive().max(600),
+      observacion: z.string().trim().max(1000).nullable().optional()
+    }).parse(request.body);
+    const user = request.user as JwtUserPayload | undefined;
+    await editarResumenCredito(params.id, body, user?.sub ? Number(user.sub) : null);
+    return getCreditoExpediente(params.id);
+  });
+
+  // Rejects the whole credit from any stage, with the reason that goes to the client.
+  app.post('/:id/rechazo', { preHandler: [app.authenticate, requirePermission('creditos:update')] }, async (request) => {
+    const params = z.object({ id: z.coerce.number().int().positive() }).parse(request.params);
+    const body = z.object({ motivo: z.string().trim().min(5).max(1000) }).parse(request.body);
+    const user = request.user as JwtUserPayload | undefined;
+    await rechazarCredito(params.id, { motivo: body.motivo, usuarioId: user?.sub ? Number(user.sub) : null });
+    return getCreditoExpediente(params.id);
   });
 
   app.get('/:id/desembolso/compras-cartera', { preHandler: [app.authenticate, requirePermission('creditos:read')] }, async (request) => {

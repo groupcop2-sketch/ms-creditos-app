@@ -4,6 +4,7 @@ import { assertEtapaAbierta, assertPuedeReabrirValidacion, countSoportesClienteP
 import { ensureEgresosSchema, formatNumeroEgreso } from './egresos.js';
 import { ensureGiros, prepararGirosTx, type DestinoCompra } from './compras-cartera-desembolso.js';
 import { ensureEmpleadoNeto } from '../pagadurias/pagadurias.service.js';
+import { puedeRechazarse } from './rechazo-credito.js';
 import { condicionLinea, ensureLineasNegocio, inversionistaEnLineaSql } from '../lineas-negocio/lineas-negocio.js';
 import { notificarEtapaAprobadaCliente, notificarPlanPagosCliente, notificarPropuestaCliente, notificarRechazoCliente } from './notificaciones-cliente.js';
 import { assertAprobacionEmpresa, esVisacion } from './visacion.js';
@@ -2336,6 +2337,10 @@ export async function getCreditoExpediente(creditoId: number) {
           representanteLegal: perfil.rows[0].empresa_representante
         }
       } : null,
+      // The panel lets staff edit product/amount/term only when the API would accept it.
+      resumenEditable: puedeRechazarse(credito.estadoSolicitud) && await assertCondicionesEditables(credito.id, 'editar el resumen').then(() => true, () => false),
+      // The panel shows 'Rechazar crédito' only when the API would accept it.
+      puedeRechazar: puedeRechazarse(credito.estadoSolicitud) && !desembolsos.rows.some((d) => (d.estado_desembolso ?? 'EJECUTADO') !== 'ANULADO'),
       siguienteAccion: currentStage
         ? `Gestionar etapa: ${currentStage.etapa}`
         : 'Credito sin etapas configuradas'
@@ -4214,6 +4219,41 @@ export async function responderPropuestaCredito(creditoId: number, propuestaId: 
         `El cliente ${acepta ? 'aceptó' : 'rechazó'} la propuesta: ${Number(p.monto).toLocaleString('es-CO')} a ${p.plazo} meses${comentario?.trim() ? `. Comentario: ${comentario.trim()}` : ''}`, null);
       await client.query('commit');
       return { estado };
+    } catch (error) { await client.query('rollback'); throw error; }
+  });
+}
+
+/**
+ * Staff edit of the credit summary (product, amount, term) while nothing fixed the amounts yet: same rule as the
+ * conditions adjustment. Rate and installment are recalculated here from the product, never typed by hand.
+ */
+export async function editarResumenCredito(creditoId: number, input: { idProductoCredito: number; monto: number; plazo: number; observacion?: string | null }, usuarioId: number | null) {
+  await assertCondicionesEditables(creditoId, 'editar el resumen');
+  return withClient(async (client) => {
+    await client.query('begin');
+    try {
+      const antes = await client.query<{ producto: string | null; monto: string; plazo: number; cuota: string | null; estado: string | null }>(
+        `select p.nombre as producto, c.val_monto_solicitado as monto, c.num_plazo as plazo, c.val_cuota_estimada as cuota, c.v_estado_solicitud as estado
+         from "Creditos"."TBL_CREDITOS" c left join "Creditos"."TBL_PRODUCTOS_CREDITO" p on p.id_producto_credito = c.id_producto_credito
+         where c.id_credito = $1 for update of c`, [creditoId]);
+      if (!antes.rowCount) throw new SecurityError('Solicitud de credito no encontrada', 404);
+      if (['RECHAZADO', 'ANULADO', 'DESEMBOLSADO', 'PAGADO'].includes((antes.rows[0].estado ?? '').toUpperCase())) {
+        throw new SecurityError(`No se puede editar un crédito en estado ${antes.rows[0].estado}`, 400);
+      }
+      const producto = await client.query<{ nombre: string; id_tipo_credito: number }>(
+        'select nombre, id_tipo_credito from "Creditos"."TBL_PRODUCTOS_CREDITO" where id_producto_credito = $1', [input.idProductoCredito]);
+      if (!producto.rowCount) throw new SecurityError('Producto de crédito no encontrado', 404);
+      // Product first: the calculation below reads limits and attributes from the credit's product.
+      await client.query('update "Creditos"."TBL_CREDITOS" set id_producto_credito = $2, id_tipo_credito = $3 where id_credito = $1',
+        [creditoId, input.idProductoCredito, producto.rows[0].id_tipo_credito]);
+      const { simulacion: r } = await evaluarCondiciones(client, creditoId, { monto: input.monto, plazo: input.plazo });
+      await client.query(
+        `update "Creditos"."TBL_CREDITOS" set val_monto_solicitado = $2, num_plazo = $3, val_cuota_estimada = $4, v_valor_credito = $5, val_tasa = $6, fec_actualizacion = now()
+         where id_credito = $1`, [creditoId, r.monto, r.plazo, r.cuota, r.valorCredito, r.tasaMensual]);
+      const a = antes.rows[0];
+      await addCreditoHistory(client, creditoId, null, 'RESUMEN_EDITADO', null, null,
+        `${a.producto ?? '—'} ${Number(a.monto).toLocaleString('es-CO')} a ${a.plazo} meses → ${producto.rows[0].nombre} ${r.monto.toLocaleString('es-CO')} a ${r.plazo} meses (cuota ${r.cuota.toLocaleString('es-CO')})${input.observacion?.trim() ? '. ' + input.observacion.trim() : ''}`, usuarioId);
+      await client.query('commit');
     } catch (error) { await client.query('rollback'); throw error; }
   });
 }
