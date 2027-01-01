@@ -27,7 +27,8 @@
     "test:plan-mora": "tsx --env-file=.env scripts/test-plan-mora.mts",
     "test:datos-personales": "tsx --env-file=.env scripts/test-datos-personales.mts",
     "test:cobranza": "tsx --env-file=.env scripts/test-cobranza.mts",
-    "test:compras-cartera": "tsx --env-file=.env scripts/test-compras-cartera.mts"
+    "test:compras-cartera": "tsx --env-file=.env scripts/test-compras-cartera.mts",
+    "test:recaudo-manual": "tsx --env-file=.env scripts/test-recaudo-manual.mts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1146.0",

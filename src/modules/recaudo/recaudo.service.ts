@@ -173,7 +173,8 @@ const mapDetalleCalc = (d: FilaDetalle) => ({
   totalCuotas: d.total_cuotas, cuotasPendientes: d.cuotas_pendientes, valorCuota: num(d.valor_cuota), mora: num(d.mora), total: num(d.total), saldoCapital: num(d.saldo_capital)
 });
 
-export async function generarCuentaCobro(input: { empresaId: number; periodo: string; lineaId: number; fechaPagoNomina?: string | null; idCuentaEgreso?: number | null; usuarioId: number | null }) {
+/** `creditos`: bill only these people (empty/absent = everyone with installments due in the period). */
+export async function generarCuentaCobro(input: { empresaId: number; periodo: string; lineaId: number; fechaPagoNomina?: string | null; idCuentaEgreso?: number | null; creditos?: number[] | null; usuarioId: number | null }) {
   assertPeriodo(input.periodo);
   await ensureRecaudo();
   await ensureEgresos();
@@ -191,8 +192,11 @@ export async function generarCuentaCobro(input: { empresaId: number; periodo: st
        where c.id_empresa = $1 and q.estado <> 'PAGADA'`, [input.empresaId]);
     for (const c of creditos.rows) await recalcularMoraCredito(client, c.id_credito);
 
-    const detalle = await calcularDetalle(client, input.empresaId, input.periodo, input.lineaId);
-    if (!detalle.length) throw new SecurityError(`${e.v_razon_social} no tiene cuotas por cobrar en ${nombrePeriodo(input.periodo)}`, 400);
+    const todos = await calcularDetalle(client, input.empresaId, input.periodo, input.lineaId);
+    if (!todos.length) throw new SecurityError(`${e.v_razon_social} no tiene cuotas por cobrar en ${nombrePeriodo(input.periodo)}`, 400);
+    const elegidos = new Set(input.creditos ?? []);
+    const detalle = elegidos.size ? todos.filter((d) => elegidos.has(d.id_credito)) : todos;
+    if (detalle.length !== (elegidos.size || todos.length)) throw new SecurityError('Algunos créditos elegidos no tienen cuotas por cobrar en el periodo. Actualiza la vista previa.', 400);
     const total = round(detalle.reduce((s, d) => s + num(d.total), 0));
     const pago = input.fechaPagoNomina || fechaPagoNomina(input.periodo, e.dia_pago_nomina, e.ajustar_fin_semana);
     let cuentaEgreso = input.idCuentaEgreso ?? null;
@@ -224,6 +228,14 @@ export async function generarCuentaCobro(input: { empresaId: number; periodo: st
   return getCuentaCobro(id);
 }
 
+/** Credits of a collection notice that already got a payment from one of its applied batches (file or manual). */
+async function creditosConPago(client: Db, idCuenta: number) {
+  const r = await client.query<{ id_credito: number }>(
+    `select distinct f.id_credito from "Creditos"."TBL_RECAUDO_LOTE_FILAS" f inner join "Creditos"."TBL_RECAUDO_LOTES" l on l.id_lote = f.id_lote
+     where l.id_cuenta_cobro = $1 and l.estado = 'APLICADO' and f.id_credito_pago is not null`, [idCuenta]);
+  return new Set(r.rows.map((x) => x.id_credito));
+}
+
 export async function getCuentaCobro(id: number) {
   await ensureRecaudo();
   const r = await pool.query<CuentaRow>(`select *, ${DATE_COLS} from "Creditos"."TBL_CUENTAS_COBRO" where id_cuenta_cobro = $1`, [id]);
@@ -233,6 +245,7 @@ export async function getCuentaCobro(id: number) {
   const detalle = await pool.query(
     `select id_credito, consecutivo_credito, identificacion, nombre, numero_cuota, total_cuotas, cuotas_pendientes, valor_cuota, mora, total, saldo_capital
      from "Creditos"."TBL_CUENTA_COBRO_DETALLE" where id_cuenta_cobro = $1 order by nombre, id_credito`, [id]);
+  const pagados = await creditosConPago(pool, id);
   await ensureEgresos();
   const cuentaGiro = c.id_cuenta_egreso
     ? (await pool.query<{ banco: string; tipo_cuenta: string; numero_cuenta: string; titular: string | null }>(
@@ -246,7 +259,8 @@ export async function getCuentaCobro(id: number) {
     cuentaGiro: cuentaGiro ? { banco: cuentaGiro.banco, tipo: cuentaGiro.tipo_cuenta, numero: cuentaGiro.numero_cuenta, titular: cuentaGiro.titular } : null,
     detalle: detalle.rows.map((d) => ({
       idCredito: d.id_credito, consecutivo: d.consecutivo_credito, identificacion: d.identificacion, nombre: d.nombre, numeroCuota: d.numero_cuota,
-      totalCuotas: d.total_cuotas, cuotasPendientes: d.cuotas_pendientes, valorCuota: num(d.valor_cuota), mora: num(d.mora), total: num(d.total), saldoCapital: num(d.saldo_capital)
+      totalCuotas: d.total_cuotas, cuotasPendientes: d.cuotas_pendientes, valorCuota: num(d.valor_cuota), mora: num(d.mora), total: num(d.total), saldoCapital: num(d.saldo_capital),
+      pagado: pagados.has(d.id_credito)
     }))
   };
 }
@@ -369,17 +383,38 @@ export async function cuentaVigente(client: Db, empresaId: number, periodo: stri
   return r.rows[0];
 }
 
-/** `formato`: overrides the company's file template (reports sent from the company's own login use the NOMIA format). */
-export async function prepararConciliacion(client: Db, empresaId: number, periodo: string, lineaId: number, texto: string, formato?: PlantillaArchivo) {
+export type PagoManual = { idCredito: number; valor: number };
+
+/** Builds the file rows of a manual payment (the company did not send the file) from the credits of the notice. */
+export function filasManuales(detalle: DetalleCobro[], pagos: PagoManual[]) {
+  if (!pagos.length) throw new SecurityError('Agrega al menos un pago', 400);
+  if (new Set(pagos.map((p) => p.idCredito)).size !== pagos.length) throw new SecurityError('Un crédito aparece dos veces en el pago manual', 400);
+  return pagos.map((p, i) => {
+    const d = detalle.find((x) => x.idCredito === p.idCredito);
+    if (!d) throw new SecurityError('Uno de los créditos ya tiene pago en esta cuenta de cobro o no está en ella. Actualiza la pantalla.', 409);
+    if (!(p.valor > 0)) throw new SecurityError(`El valor del pago de ${d.nombre} debe ser mayor a cero`, 400);
+    return { fila: i + 1, identificacion: d.identificacion, valor: round(p.valor), credito: d.consecutivo, nombre: d.nombre, novedad: '', datos: {} };
+  });
+}
+
+/**
+ * `formato`: overrides the company's file template (reports sent from the company's own login use the NOMIA format).
+ * `manual`: payments typed by staff instead of a file. A notice can take several batches: credits already paid by an
+ * applied batch are left out, so nobody is paid twice.
+ */
+export async function prepararConciliacion(client: Db, empresaId: number, periodo: string, lineaId: number, texto: string, formato?: PlantillaArchivo, manual?: PagoManual[]) {
   assertPeriodo(periodo);
-  const plantilla = formato ?? await getPlantilla(empresaId);
-  if (!plantilla) throw new SecurityError('La empresa no tiene formato de archivo configurado. Configúralo en Formatos por empresa.', 409);
+  const plantilla = manual ? null : formato ?? await getPlantilla(empresaId);
+  if (!manual && !plantilla) throw new SecurityError('La empresa no tiene formato de archivo configurado. Configúralo en Formatos por empresa.', 409);
   const cuenta = await cuentaVigente(client, empresaId, periodo, lineaId);
   const det = await client.query<{ id_credito: number; consecutivo_credito: string; identificacion: string; nombre: string; total: string }>(
     'select id_credito, consecutivo_credito, identificacion, nombre, total from "Creditos"."TBL_CUENTA_COBRO_DETALLE" where id_cuenta_cobro = $1', [cuenta.id_cuenta_cobro]);
-  const detalle: DetalleCobro[] = det.rows.map((d) => ({ idCredito: d.id_credito, consecutivo: d.consecutivo_credito, identificacion: d.identificacion, nombre: d.nombre, total: num(d.total) }));
-  const parsed = parseArchivo(texto, plantilla);
-  const items = conciliar(detalle, parsed.filas, plantilla.novedades);
+  const pagados = await creditosConPago(client, cuenta.id_cuenta_cobro);
+  const detalle: DetalleCobro[] = det.rows.filter((d) => !pagados.has(d.id_credito))
+    .map((d) => ({ idCredito: d.id_credito, consecutivo: d.consecutivo_credito, identificacion: d.identificacion, nombre: d.nombre, total: num(d.total) }));
+  const parsed = manual ? { filas: filasManuales(detalle, manual), errores: [], encabezados: [] as string[] } : parseArchivo(texto, plantilla!);
+  // A manual payment covers only the people typed: the rest are not "missing", they are simply pending.
+  const items = conciliar(detalle, parsed.filas, plantilla?.novedades ?? {}).filter((i) => !manual || i.resultado !== 'FALTANTE');
   const totalArchivo = round(parsed.filas.reduce((s, f) => s + f.valor, 0));
   const aplicables = items.filter((i) => RESULTADOS_APLICABLES.has(i.resultado));
   return {
@@ -390,7 +425,8 @@ export async function prepararConciliacion(client: Db, empresaId: number, period
       pagos: aplicables.length,
       revision: round(items.filter((i) => RESULTADOS_REVISION.has(i.resultado)).reduce((s, i) => s + i.valor, 0))
     },
-    hash: createHash('sha256').update(`${empresaId}|${periodo}|${lineaId}|${texto.replace(/\r\n/g, '\n').trim()}`).digest('hex')
+    // Manual batches are unique by construction (already-paid credits are excluded), so the hash only guards files.
+    hash: createHash('sha256').update(manual ? `manual|${cuenta.id_cuenta_cobro}|${JSON.stringify(manual)}|${Date.now()}` : `${empresaId}|${periodo}|${lineaId}|${texto.replace(/\r\n/g, '\n').trim()}`).digest('hex')
   };
 }
 
@@ -406,7 +442,7 @@ export async function conciliarArchivo(input: { empresaId: number; periodo: stri
   return { ...vistaConciliacion(c), loteExistente: previo.rows[0]?.id_lote ?? null };
 }
 
-export async function aplicarLote(input: { empresaId: number; periodo: string; lineaId: number; texto: string; nombreArchivo?: string | null; fechaGiro: string; valorGirado: number; usuarioId: number | null; reporte?: { id: number; formato: PlantillaArchivo } }) {
+export async function aplicarLote(input: { empresaId: number; periodo: string; lineaId: number; texto: string; nombreArchivo?: string | null; fechaGiro: string; valorGirado: number; usuarioId: number | null; reporte?: { id: number; formato: PlantillaArchivo }; manual?: PagoManual[] }) {
   await ensureRecaudo();
   const id = await tx(async (client) => {
     await assertPeriodoAbierto(input.periodo, client);
@@ -415,13 +451,13 @@ export async function aplicarLote(input: { empresaId: number; periodo: string; l
       const r = await client.query(`update "Creditos"."TBL_RECAUDO_REPORTES" set estado = 'APLICADO' where id_reporte = $1 and estado = 'ENVIADO'`, [input.reporte.id]);
       if (!r.rowCount) throw new SecurityError('La empresa reemplazó este reporte o ya fue gestionado. Actualiza la pantalla.', 409);
     }
-    const c = await prepararConciliacion(client, input.empresaId, input.periodo, input.lineaId, input.texto, input.reporte?.formato);
+    const c = await prepararConciliacion(client, input.empresaId, input.periodo, input.lineaId, input.texto, input.reporte?.formato, input.manual);
     if (c.parsed.errores.length) throw new SecurityError(`El archivo tiene ${c.parsed.errores.length} filas que no se pudieron leer. Corrígelas antes de aplicar.`, 409);
     if (round(input.valorGirado) !== c.totales.totalArchivo) {
       throw new SecurityError(`El archivo suma $${c.totales.totalArchivo.toLocaleString('es-CO')} y el giro registrado es $${round(input.valorGirado).toLocaleString('es-CO')}. Deben coincidir.`, 409);
     }
-    if (!['GENERADA', 'ENVIADA'].includes(c.cuenta.estado)) {
-      throw new SecurityError(c.cuenta.estado === 'NO_GIRO' ? 'La cuenta está marcada como «no giró».' : 'Esta cuenta de cobro ya tiene un lote aplicado. Reversa ese lote para cargar otro archivo.', 409);
+    if (!['GENERADA', 'ENVIADA', 'CONCILIADA_PARCIAL'].includes(c.cuenta.estado)) {
+      throw new SecurityError(c.cuenta.estado === 'NO_GIRO' ? 'La cuenta está marcada como «no giró».' : 'Todos los créditos de esta cuenta de cobro ya tienen pago. Reversa un lote para cargar otro.', 409);
     }
     const dup = await client.query(`select 1 from "Creditos"."TBL_RECAUDO_LOTES" where hash = $1 and estado = 'APLICADO'`, [c.hash]);
     if (dup.rowCount) throw new SecurityError('Este archivo ya fue aplicado. Un archivo no se puede aplicar dos veces.', 409);
@@ -451,8 +487,12 @@ export async function aplicarLote(input: { empresaId: number; periodo: string; l
       }
       await insertarFila(client, idLote, item, pagoId);
     }
-    const completo = c.items.every((i) => i.resultado === 'COMPLETO' || i.resultado === 'EXCEDENTE');
     await client.query(`update "Creditos"."TBL_RECAUDO_LOTES" set total_aplicado = $2, pagos = $3 where id_lote = $1`, [idLote, round(aplicado), pagos]);
+    // Fully reconciled only when every credit of the notice is paid in full by some applied batch.
+    const completo = (await client.query<{ ok: boolean }>(
+      `select bool_and(exists (select 1 from "Creditos"."TBL_RECAUDO_LOTE_FILAS" f inner join "Creditos"."TBL_RECAUDO_LOTES" l on l.id_lote = f.id_lote
+                               where l.id_cuenta_cobro = d.id_cuenta_cobro and l.estado = 'APLICADO' and f.id_credito = d.id_credito and f.resultado in ('COMPLETO', 'EXCEDENTE'))) as ok
+       from "Creditos"."TBL_CUENTA_COBRO_DETALLE" d where d.id_cuenta_cobro = $1`, [c.cuenta.id_cuenta_cobro])).rows[0]?.ok === true;
     await client.query(
       `update "Creditos"."TBL_CUENTAS_COBRO" set recibido = recibido + $2, estado = $3 where id_cuenta_cobro = $1`,
       [c.cuenta.id_cuenta_cobro, round(aplicado), completo ? 'CONCILIADA' : 'CONCILIADA_PARCIAL']);
@@ -523,7 +563,9 @@ export async function reversarLote(id: number, motivo: string, usuarioId: number
       `update "Creditos"."TBL_RECAUDO_LOTES" set estado = 'REVERSADO', motivo_reverso = $2, id_usuario_reverso = $3, fecha_reverso = now() where id_lote = $1`, [id, motivo, usuarioId]);
     await client.query(
       `update "Creditos"."TBL_CUENTAS_COBRO"
-       set recibido = greatest(0, recibido - $2), estado = case when envios > 0 then 'ENVIADA' else 'GENERADA' end
+       set recibido = greatest(0, recibido - $2),
+           estado = case when exists (select 1 from "Creditos"."TBL_RECAUDO_LOTES" x where x.id_cuenta_cobro = $1 and x.estado = 'APLICADO') then 'CONCILIADA_PARCIAL'
+                         when envios > 0 then 'ENVIADA' else 'GENERADA' end
        where id_cuenta_cobro = $1`, [l.rows[0].id_cuenta_cobro, num(l.rows[0].total_aplicado)]);
   });
   return getLote(id);
@@ -583,23 +625,41 @@ export async function marcarNovedadesRevisadas(periodo: string, lineas: number[]
 
 type ResumenCuenta = { pagadas: number; conSaldo: number; arrastre: number; reclamar: number; novedades: number; favor: number };
 
+type FilaResumen = { id_lote: number; id_credito: number | null; resultado: string; valor: string; cobrado: string | null };
+
+/**
+ * A notice can take several batches (files or manual). Each credit counts with its latest batch that said something
+ * about it; a "not in the file" row never hides an earlier payment or novelty. Credits no batch covered are still owed.
+ */
+export function resumenPorCredito(filas: FilaResumen[], detalle: { id_credito: number; total: string }[]) {
+  const ultimo = new Map<number, number>();
+  for (const f of filas) if (f.id_credito != null && f.resultado !== 'FALTANTE') ultimo.set(f.id_credito, Math.max(ultimo.get(f.id_credito) ?? 0, f.id_lote));
+  const vigentes = filas.filter((f) => f.resultado !== 'FALTANTE' && (f.id_credito == null || f.id_lote === ultimo.get(f.id_credito)));
+  const faltan = detalle.filter((d) => !ultimo.has(d.id_credito)).map((d) => ({ id_lote: 0, id_credito: d.id_credito, resultado: 'FALTANTE', valor: '0', cobrado: d.total }));
+  return [...vigentes, ...faltan];
+}
+
 async function resumenCuentas(client: Db, periodo: string, lineas: number[] | null) {
   const cuentas = await client.query<CuentaRow & { empresa: string; linea: string }>(
     `select cc.*, to_char(cc.fecha_limite_giro, 'YYYY-MM-DD') as fecha_limite_giro, e.v_razon_social as empresa, ln.v_nombre as linea
      from "Creditos"."TBL_CUENTAS_COBRO" cc inner join "Creditos"."TBL_EMPRESAS" e on e.id_empresa = cc.id_empresa
      inner join "Creditos"."TBL_LINEAS_NEGOCIO" ln on ln.id_linea_negocio = cc.id_linea_negocio
      where cc.periodo = $1 and cc.estado <> 'ANULADA' and ${enLineas(lineas, 'cc.id_linea_negocio')} order by e.v_razon_social`, [periodo]);
-  const filas = await client.query<{ id_cuenta_cobro: number; resultado: string; valor: string; cobrado: string | null }>(
-    `select l.id_cuenta_cobro, f.resultado, f.valor, f.cobrado
+  const filas = await client.query<{ id_cuenta_cobro: number; id_lote: number; id_credito: number | null; resultado: string; valor: string; cobrado: string | null }>(
+    `select l.id_cuenta_cobro, l.id_lote, f.id_credito, f.resultado, f.valor, f.cobrado
      from "Creditos"."TBL_RECAUDO_LOTE_FILAS" f inner join "Creditos"."TBL_RECAUDO_LOTES" l on l.id_lote = f.id_lote
      where l.periodo = $1 and l.estado = 'APLICADO'`, [periodo]);
+  const detalle = await client.query<{ id_cuenta_cobro: number; id_credito: number; total: string }>(
+    `select d.id_cuenta_cobro, d.id_credito, d.total from "Creditos"."TBL_CUENTA_COBRO_DETALLE" d
+     inner join "Creditos"."TBL_CUENTAS_COBRO" cc on cc.id_cuenta_cobro = d.id_cuenta_cobro where cc.periodo = $1 and cc.estado <> 'ANULADA'`, [periodo]);
   return cuentas.rows.map((c) => {
     let r: ResumenCuenta | null = null;
     if (c.estado === 'NO_GIRO') {
       r = { pagadas: 0, conSaldo: 0, arrastre: num(c.total), reclamar: num(c.total), novedades: 0, favor: 0 };
     } else if (c.estado === 'CONCILIADA' || c.estado === 'CONCILIADA_PARCIAL') {
       r = { pagadas: 0, conSaldo: 0, arrastre: 0, reclamar: 0, novedades: 0, favor: 0 };
-      for (const f of filas.rows.filter((x) => x.id_cuenta_cobro === c.id_cuenta_cobro)) {
+      const propias = filas.rows.filter((x) => x.id_cuenta_cobro === c.id_cuenta_cobro);
+      for (const f of resumenPorCredito(propias, detalle.rows.filter((d) => d.id_cuenta_cobro === c.id_cuenta_cobro))) {
         const valor = num(f.valor), cobrado = num(f.cobrado);
         if (f.resultado === 'COMPLETO') r.pagadas++;
         else if (f.resultado === 'EXCEDENTE') { r.pagadas++; r.favor += valor - cobrado; }

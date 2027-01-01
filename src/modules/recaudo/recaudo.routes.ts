@@ -79,7 +79,8 @@ export async function recaudoRoutes(app: FastifyInstance) {
     return svc.vistaPreviaCobro(q.empresaId, q.periodo, q.lineaId ?? await lineaPrincipal());
   });
   app.post('/cuentas-cobro', cobro, async (req) => {
-    const b = z.object({ empresaId: z.number().int().positive(), periodo, lineaId, fechaPagoNomina: fecha.nullish(), idCuentaEgreso: z.number().int().positive().nullish() }).parse(req.body);
+    const b = z.object({ empresaId: z.number().int().positive(), periodo, lineaId, fechaPagoNomina: fecha.nullish(), idCuentaEgreso: z.number().int().positive().nullish(),
+      creditos: z.array(z.number().int().positive()).max(5000).nullish() }).parse(req.body);
     return svc.generarCuentaCobro({ ...b, lineaId: b.lineaId ?? await lineaPrincipal(), usuarioId: usuarioId(req) });
   });
   app.get('/cuentas-cobro/:id', read, async (req) => svc.getCuentaCobro(id.parse(req.params).id));
@@ -116,6 +117,18 @@ export async function recaudoRoutes(app: FastifyInstance) {
   app.post('/lotes', { ...aplicar, ...BIG }, async (req) => {
     const b = z.object({ empresaId: z.number().int().positive(), periodo, lineaId, texto, nombreArchivo: z.string().max(200).nullish(), fechaGiro: fecha, valorGirado: z.number().nonnegative() }).parse(req.body);
     return svc.aplicarLote({ ...b, lineaId: b.lineaId ?? await lineaPrincipal(), usuarioId: usuarioId(req) });
+  });
+  // Manual payment: the company paid but did not send the file. Same path as a file batch (accounting, history, closing).
+  app.post('/lotes/manual', aplicar, async (req) => {
+    const b = z.object({
+      empresaId: z.number().int().positive(), periodo, lineaId, fechaGiro: fecha, observacion: z.string().trim().max(200).nullish(),
+      pagos: z.array(z.object({ idCredito: z.number().int().positive(), valor: z.number().positive().max(1e12) })).min(1).max(500)
+    }).parse(req.body);
+    const valorGirado = Math.round(b.pagos.reduce((s, p) => s + p.valor, 0) * 100) / 100;
+    return svc.aplicarLote({
+      empresaId: b.empresaId, periodo: b.periodo, lineaId: b.lineaId ?? await lineaPrincipal(), texto: JSON.stringify(b.pagos),
+      nombreArchivo: `Pago manual${b.observacion ? ` · ${b.observacion}` : ''}`, fechaGiro: b.fechaGiro, valorGirado, manual: b.pagos, usuarioId: usuarioId(req)
+    });
   });
   // Payment reports sent by the companies from their own login
   app.get('/reportes', read, async (req) => listarReportes(z.object({ periodo }).parse(req.query).periodo, await lineasDeRequest(req)));
